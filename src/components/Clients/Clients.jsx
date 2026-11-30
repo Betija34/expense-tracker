@@ -160,6 +160,11 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
   const [phaseRows, setPhaseRows]         = useState([])
   const [phasesLoading, setPhasesLoading] = useState(false)
   const [phasesError, setPhasesError]     = useState(null)
+  // All clients' fee phases (V38), so the monthly-fee rows use the phase
+  // covering the month — the same amount Issue Invoice suggests — instead
+  // of the client's base "Monthly fee (net)". Bumped after a client save.
+  const [allFeePhases, setAllFeePhases]   = useState([])
+  const [feePhasesVersion, setFeePhasesVersion] = useState(0)
   // One-off invoice modal state. null = closed.
   // Otherwise: { client_id, oneoff_type ('service' | 'reimbursement'),
   //              description, amount_net, vat_rate, notes }
@@ -181,6 +186,18 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
   // SOA modal — holds the client row whose Statement of Account is
   // being generated. Null = modal closed.
   const [soaClient, setSoaClient] = useState(null)
+
+  // ---- Fee phases for all of this company's clients ----
+  useEffect(() => {
+    if (!clients.length) { setAllFeePhases([]); return }
+    let cancelled = false
+    supabase.from('client_fee_phases').select('*').in('client_id', clients.map(c => c.id))
+      .then(({ data, error }) => {
+        // If phases can't be read (e.g. V38 not run) fall back to base fees.
+        if (!cancelled) setAllFeePhases(error ? [] : (data || []))
+      })
+    return () => { cancelled = true }
+  }, [clients, feePhasesVersion])
 
   // ---- Loader ----
   useEffect(() => {
@@ -427,6 +444,18 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
         (a.source_month - b.source_month)
       )
 
+  // Monthly fee for (year, month): the amount of the fee phase covering that
+  // month (same rule as Issue Invoice). Falls back to the client's base
+  // "Monthly fee (net)" when the client has no monthly phases, or when no
+  // single phase covers the month.
+  const monthlyFeeFor = (client, year = selectedYear, month = selectedMonth) => {
+    if (!client) return 0
+    const phases = allFeePhases.filter(p => p.client_id === client.id)
+    const res = resolveMonthlyFee(client, phases, year, month)
+    if (res.status === 'phase') return Number(res.amount || 0)
+    return Number(client.monthly_fee_net || 0)
+  }
+
   // Generic "natural amount this client expects to be billed for this
   // type in this period". Variable expenses come from the expenses
   // table; monthly fee + fixed expense reimbursement are static values
@@ -436,7 +465,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
     // Frozen project (V41): nothing is billable for a frozen month.
     if (isFrozen(client, year, month)) return 0
     if (invoiceType === 'monthly_fee') {
-      return Number(client.monthly_fee_net || 0)
+      return monthlyFeeFor(client, year, month)
     }
     if (invoiceType === 'fixed_expense') {
       return Number(client.monthly_fixed_expense_net || 0)
@@ -453,7 +482,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
   const effectiveAmountFor = (client, invoiceType = 'variable_expense') => {
     const ownNatural =
       isFrozen(client, selectedYear, selectedMonth) ? 0 :
-      invoiceType === 'monthly_fee'   ? Number(client.monthly_fee_net || 0) :
+      invoiceType === 'monthly_fee'   ? monthlyFeeFor(client) :
       invoiceType === 'fixed_expense' ? Number(client.monthly_fixed_expense_net || 0) :
       reimbursableFor(client)
     const naturalCounted = outboundDeferralFor(client, invoiceType) ? 0 : ownNatural
@@ -502,7 +531,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
     const hasInbound  = bk.items.some(i => i.isDeferred)
     const hasOutbound = !!bk.outbound
     const natural     =
-      invoiceType === 'monthly_fee'   ? Number(client.monthly_fee_net || 0) :
+      invoiceType === 'monthly_fee'   ? monthlyFeeFor(client) :
       invoiceType === 'fixed_expense' ? Number(client.monthly_fixed_expense_net || 0) :
       reimbursableFor(client)
     // Standalone "this month's natural" info chip — surfaced on saved DB
@@ -604,7 +633,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
     const outbound = outboundDeferralFor(client, invoiceType)
     const inbound  = inboundDeferralsFor(client, invoiceType)
     const natural  =
-      invoiceType === 'monthly_fee'   ? Number(client.monthly_fee_net || 0) :
+      invoiceType === 'monthly_fee'   ? monthlyFeeFor(client) :
       invoiceType === 'fixed_expense' ? Number(client.monthly_fixed_expense_net || 0) :
       reimbursableFor(client)
     const items = []
@@ -646,7 +675,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
       }
     }
     const ownNatural =
-      invoiceType === 'monthly_fee'   ? Number(client.monthly_fee_net || 0) :
+      invoiceType === 'monthly_fee'   ? monthlyFeeFor(client) :
       invoiceType === 'fixed_expense' ? Number(client.monthly_fixed_expense_net || 0) :
       reimbursableFor(client)
     const outbound = outboundDeferralFor(client, invoiceType)
@@ -1021,7 +1050,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
       if (representsPeriod) {
         // Per-month split: this invoice is for ONE specific source
         // month's fee (e.g. "January 2026 fee" billed in March).
-        amount_net  = Number(client.monthly_fee_net || 0)
+        amount_net  = monthlyFeeFor(client, representsPeriod.year, representsPeriod.month)
         description = `${monthName(representsPeriod.month)} ${representsPeriod.year} fee`
       } else {
         // Combined/legacy: effective amount = natural + any inbound.
@@ -2109,6 +2138,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
         if (updErr) throw updErr
         setClients(prev => prev.map(c => c.id === updated.id ? updated : c))
         await savePhases(updated.id)
+        setFeePhasesVersion(v => v + 1)
       } else {
         const { data: inserted, error: insErr } = await supabase
           .from('clients')
@@ -2119,7 +2149,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
         setClients(prev => [...prev, inserted].sort((a, b) =>
           (a.trade_name || a.legal_name).localeCompare(b.trade_name || b.legal_name)
         ))
-        if (phaseRows.length > 0) await savePhases(inserted.id)
+        if (phaseRows.length > 0) { await savePhases(inserted.id); setFeePhasesVersion(v => v + 1) }
       }
       closeModal()
     } catch (err) {
@@ -2276,7 +2306,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
     for (const c of clients) {
       if (!c.active) continue
       const frozenHere = isFrozen(c, selectedYear, selectedMonth)
-      if (!frozenHere && Number(c.monthly_fee_net || 0) > 0 &&
+      if (!frozenHere && monthlyFeeFor(c) > 0 &&
           !clientIdsByType.get('monthly_fee')?.has(c.id) &&
           billedElsewhereFor(c.id, 'monthly_fee').length === 0) {
         placeholderTotal += 1
@@ -2340,7 +2370,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
   const totalMonthlyBillable = clients
     .filter(c => c.active && !isFrozen(c, selectedYear, selectedMonth))
     .reduce((sum, c) => {
-      const feeWithVat   = Number(c.monthly_fee_net || 0) * (1 + Number(c.vat_rate || 0))
+      const feeWithVat   = monthlyFeeFor(c) * (1 + Number(c.vat_rate || 0))
       const fixedExpense = Number(c.monthly_fixed_expense_net || 0)
       return sum + feeWithVat + fixedExpense
     }, 0)
@@ -2497,7 +2527,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
               // Not natural if this month's fee was already invoiced in
               // another month (advance / later) — shown as a coloured row.
               const hasNatural  = !hasOutbound && !isFrozen(c, selectedYear, selectedMonth) &&
-                Number(c.monthly_fee_net || 0) > 0 &&
+                monthlyFeeFor(c) > 0 &&
                 billedElsewhereFor(c.id, 'monthly_fee').length === 0
               // Split rows FILED here for other months with no deferral
               // behind them (e.g. October billed in advance in September,
@@ -2527,7 +2557,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
               if (hasNatural) {
                 instances.push({
                   year: selectedYear, month: selectedMonth,
-                  amount: Number(c.monthly_fee_net || 0), isDeferred: false,
+                  amount: monthlyFeeFor(c), isDeferred: false,
                 })
               }
               instances.sort((a, b) => (a.year - b.year) || (a.month - b.month))
@@ -2696,7 +2726,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
                                 style={{ fontSize: 11, color: '#9ca3af' }}
                                 title="Invoice issued — this month's fee is billed and can't be deferred"
                               >—</span>
-                            ) : Number(c.monthly_fee_net || 0) > 0 ? (
+                            ) : monthlyFeeFor(c) > 0 ? (
                               <button
                                 className="row-btn"
                                 style={{ fontSize: 11, padding: '3px 8px', background: '#f3f4f6', border: '1px solid #d1d5db', borderRadius: 4 }}
@@ -2809,7 +2839,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
                                 style={{ fontSize: 11, color: '#9ca3af' }}
                                 title="Invoice issued — this month's fee is billed and can't be deferred"
                               >—</span>
-                            ) : Number(c.monthly_fee_net || 0) > 0 ? (
+                            ) : monthlyFeeFor(c) > 0 ? (
                               <button
                                 className="row-btn"
                                 style={{ fontSize: 11, padding: '3px 8px', background: '#f3f4f6', border: '1px solid #d1d5db', borderRadius: 4 }}
@@ -2851,7 +2881,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
                             </div>
                           </td>
                           <td style={{ textAlign: 'right', textDecoration: 'line-through', color: '#9ca3af', fontFamily: 'monospace' }}>
-                            {formatEuro(Number(c.monthly_fee_net || 0))}
+                            {formatEuro(monthlyFeeFor(c))}
                           </td>
                           <td></td>
                           <td></td>
@@ -3942,7 +3972,7 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
                           {freezeLabel(c)}
                           {c.frozen_note ? <div style={{ fontSize: 11, color: '#6b7280' }}>{c.frozen_note}</div> : null}
                         </td>
-                        <td style={{ textAlign: 'right', fontFamily: 'monospace', opacity: 0.55 }}>{formatEuro(c.monthly_fee_net)}</td>
+                        <td style={{ textAlign: 'right', fontFamily: 'monospace', opacity: 0.55 }}>{formatEuro(monthlyFeeFor(c))}</td>
                         <td>
                           {tagged > 0 ? (
                             <span style={{ color: '#b91c1c', fontWeight: 600 }}>
