@@ -622,6 +622,21 @@ export function InvoiceBuilder({ selectedCompany, selectedMonth, selectedYear })
       }
       const { error } = await supabase.from('invoices').insert(rows).select('id')
       if (error) throw error
+      // Remove empty drafts (no invoice number, still 'planned') that Client
+      // Invoicing auto-created for the same client + type + month(s) — the
+      // invoice just saved replaces them, so they must not linger as a
+      // second row (e.g. a stale €6,000 draft next to the real €3,500 one).
+      for (const r of rows) {
+        const ry = r.represents_period_year  || r.period_year
+        const rm = r.represents_period_month || r.period_month
+        await supabase.from('invoices').delete()
+          .eq('company_id', r.company_id)
+          .eq('client_id', r.client_id)
+          .eq('invoice_type', r.invoice_type)
+          .eq('status', 'planned')
+          .is('invoice_number', null)
+          .or(`and(represents_period_year.eq.${ry},represents_period_month.eq.${rm}),and(represents_period_year.is.null,period_year.eq.${ry},period_month.eq.${rm})`)
+      }
       setSavedIdx(0)
       setSavedInfo({
         count: rows.length,

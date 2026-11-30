@@ -1096,13 +1096,18 @@ export function Clients({ selectedCompany, selectedMonth, selectedYear }) {
   // Find a saved DB invoice that represents a specific source period
   // for a client+type. Used to match per-month-split placeholders to
   // their DB rows.
-  const getInvoiceForPeriodSplit = (clientId, invoiceType, representsPeriod) =>
-    invoices.find(i =>
+  // If both an empty draft (no invoice number) and a numbered invoice exist
+  // for the same month — e.g. a draft auto-created here, then the real
+  // invoice saved from Issue Invoice — show the numbered one.
+  const getInvoiceForPeriodSplit = (clientId, invoiceType, representsPeriod) => {
+    const matches = invoices.filter(i =>
       i.client_id    === clientId &&
       i.invoice_type === invoiceType &&
       i.represents_period_year  === representsPeriod.year &&
       i.represents_period_month === representsPeriod.month
-    ) || null
+    )
+    return matches.find(i => i.invoice_number) || matches[0] || null
+  }
 
   const billedElsewhereFor = (clientId, invoiceType) =>
     billedElsewhere.filter(i => i.client_id === clientId && i.invoice_type === invoiceType)
