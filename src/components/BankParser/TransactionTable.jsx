@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Fragment } from 'react'
 import { supabase } from '../../supabaseClient'
 import { nextMainRefSeq, buildMainRef } from '../../lib/refUtils'
 import { EditTransaction } from './EditTransaction'
@@ -35,6 +35,17 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
   const [loading, setLoading] = useState(false)
   const [selectedTransactions, setSelectedTransactions] = useState(new Set())
   const [filterStatus, setFilterStatus] = useState('all') // 'all', 'matched', 'unmatched'
+  // 'date' (as imported) or 'category' (grouped). Remembered in this browser.
+  const [groupBy, setGroupByState] = useState(() => {
+    try { return localStorage.getItem('bankParserGroupBy') || 'date' } catch { return 'date' }
+  })
+  // One category to look at (with the "No suggestion yet" rows after it).
+  const [focusCategory, setFocusCategory] = useState('')
+  const setGroupBy = (v) => {
+    setGroupByState(v)
+    setFocusCategory('')
+    try { localStorage.setItem('bankParserGroupBy', v) } catch { /* storage unavailable */ }
+  }
   const [editingTransaction, setEditingTransaction] = useState(null)
   const [finalizingTransaction, setFinalizingTransaction] = useState(null)
   const [recategorizing, setRecategorizing] = useState(null) // { transaction, expense }
@@ -590,6 +601,157 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
     return true
   })
 
+  // ----- Group by category (toggle above the table) -----
+  const NO_SUGGESTION = 'No suggestion yet'
+  // Pending rows: their suggested category. Finalized rows: the saved
+  // category (split rows: "Split"). No suggestion: "No suggestion yet".
+  const groupLabelFor = (t) => {
+    if (t.status === 'matched') {
+      const exps = expensesMap.get(t.id) || []
+      if (exps.length > 1) return 'Split transactions'
+      const e = exps[0]
+      if (!e) return 'Finalized (no category)'
+      return e.expense_categories?.name || 'No category'
+    }
+    const sg = suggestionsMap.get(t.id)
+    if (!sg || !sg.category_name) return NO_SUGGESTION
+    return sg.category_name
+  }
+  const groupedTransactions = (() => {
+    if (groupBy !== 'category') return []
+    const map = new Map()
+    for (const t of filteredTransactions) {
+      const label = groupLabelFor(t)
+      if (!map.has(label)) map.set(label, { key: label, label, rows: [], inTotal: 0, outTotal: 0, pending: 0 })
+      const g = map.get(label)
+      g.rows.push(t)
+      const a = Math.abs(Number(t.amount || 0))
+      if (t.transaction_type === 'credit') g.inTotal += a; else g.outTotal += a
+      if (t.status !== 'matched') g.pending++
+    }
+    let groups = [...map.values()]
+    for (const g of groups) g.rows.sort((a, b) => (a.transaction_date || '').localeCompare(b.transaction_date || ''))
+    // One category chosen: that category, then right after it the rows with
+    // no suggestion at all (some of them may belong to it too).
+    if (focusCategory && focusCategory !== NO_SUGGESTION) {
+      return groups
+        .filter(g => g.label === focusCategory || g.label === NO_SUGGESTION)
+        .sort((a, b) => (a.label === NO_SUGGESTION) - (b.label === NO_SUGGESTION))
+    }
+    if (focusCategory === NO_SUGGESTION) return groups.filter(g => g.label === NO_SUGGESTION)
+    // All categories: groups still to check first, "No suggestion yet" last, then A-Z.
+    groups.sort((a, b) =>
+      (a.label === NO_SUGGESTION) - (b.label === NO_SUGGESTION) ||
+      (b.pending > 0) - (a.pending > 0) ||
+      a.label.localeCompare(b.label))
+    return groups
+  })()
+  // Categories present in the current filter, for the picker (with counts).
+  const categoryOptions = (() => {
+    if (groupBy !== 'category') return []
+    const counts = new Map()
+    for (const t of filteredTransactions) {
+      const l = groupLabelFor(t)
+      counts.set(l, (counts.get(l) || 0) + 1)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => (a[0] === NO_SUGGESTION) - (b[0] === NO_SUGGESTION) || a[0].localeCompare(b[0]))
+  })()
+
+  const renderRow = (transaction) => (
+                <tr key={transaction.id} className={getRowClassName(transaction)}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedTransactions.has(transaction.id)}
+                      onChange={() => toggleTransaction(transaction.id)}
+                      disabled={transaction.status !== 'unmatched'}
+                    />
+                  </td>
+                  <td className="account-badge">
+                    {getAccountAbbreviation(transaction.accounts?.name)}
+                  </td>
+                  <td>
+                    {(() => {
+                      const [year, month, day] = transaction.transaction_date.split('-')
+                      return `${day}/${month}/${year}`
+                    })()}
+                  </td>
+                  <td>{transaction.description}</td>
+                  <td className={transaction.transaction_type === 'credit' ? 'amount-incoming' : 'amount-outgoing'}>
+                    ${Math.abs(transaction.amount).toFixed(2)}
+                  </td>
+                  <td>{transaction.transaction_type === 'credit' ? '➕ In' : '➖ Out'}</td>
+                  <td>{renderCategoryCell(transaction)}</td>
+                  <td>{renderStatusCell(transaction)}</td>
+                  <td>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        onClick={() => setEditingTransaction(transaction)}
+                        className="btn-edit"
+                        title="Edit transaction details (date / vendor / amount)"
+                      >
+                        ✎
+                      </button>
+                      {transaction.status !== 'matched' && (
+                        <button
+                          onClick={() => setFinalizingTransaction(transaction)}
+                          className="btn-edit"
+                          title="Finalize & categorize — creates an expense row"
+                          style={{ background: '#16a34a', color: 'white', borderColor: '#16a34a' }}
+                        >
+                          ✓
+                        </button>
+                      )}
+                      {transaction.status !== 'matched' && (
+                        <button
+                          onClick={() => handleDeleteRow(transaction)}
+                          className="btn-edit"
+                          title="Delete this row (only available before finalizing)"
+                          style={{ background: '#dc2626', color: 'white', borderColor: '#dc2626' }}
+                        >
+                          🗑
+                        </button>
+                      )}
+                      {transaction.status === 'matched' && (() => {
+                        const exps = expensesMap.get(transaction.id) || []
+                        const needsCat = exps.some(isUncategorized)
+                        return (
+                          <button
+                            onClick={async () => {
+                              // Fetch the existing expense linked to this transaction
+                              const { data: exp, error: expErr } = await supabase
+                                .from('expenses')
+                                .select('*')
+                                .eq('bank_transaction_id', transaction.id)
+                                .maybeSingle()
+                              if (expErr || !exp) {
+                                alert('Could not find the expense linked to this transaction.')
+                                return
+                              }
+                              setRecategorizing({ transaction, expense: exp })
+                            }}
+                            className="btn-edit"
+                            title={needsCat
+                              ? '⚠ This expense still has placeholder category — click to set a real one'
+                              : 'Re-categorize — edit category, subcategory, reimbursable, etc.'}
+                            style={needsCat
+                              ? {
+                                  background: '#dc2626', color: 'white', borderColor: '#dc2626',
+                                  boxShadow: '0 0 0 3px rgba(220, 38, 38, 0.2)',
+                                }
+                              : { background: '#f59e0b', color: 'white', borderColor: '#f59e0b' }
+                            }
+                          >
+                            ↻
+                          </button>
+                        )
+                      })()}
+                    </div>
+                  </td>
+                </tr>
+  )
+
   return (
     <div className="transaction-section">
       <div className="transaction-header">
@@ -604,6 +766,41 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
             </span>
           )}
         </div>
+      </div>
+
+      {/* Group by */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '6px 0', fontSize: 13 }}>
+        <strong>Group by:</strong>
+        {[['date', 'Date'], ['category', 'Category']].map(([v, label]) => (
+          <button
+            key={v}
+            type="button"
+            onClick={() => setGroupBy(v)}
+            className={`filter-btn ${groupBy === v ? 'active' : ''}`}
+          >
+            {label}
+          </button>
+        ))}
+        {groupBy === 'category' && (
+          <>
+            <span style={{ marginLeft: 10 }}><strong>Show:</strong></span>
+            <select
+              value={focusCategory}
+              onChange={(e) => setFocusCategory(e.target.value)}
+              style={{ padding: '4px 6px', fontSize: 13 }}
+            >
+              <option value="">All categories</option>
+              {categoryOptions.map(([label, n]) => (
+                <option key={label} value={label}>{label} ({n})</option>
+              ))}
+            </select>
+            {focusCategory && focusCategory !== NO_SUGGESTION && (
+              <span style={{ color: '#6b7280', fontSize: 12 }}>
+                followed by the rows with no suggestion
+              </span>
+            )}
+          </>
+        )}
       </div>
 
       {/* Filter buttons */}
@@ -734,99 +931,27 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
               </tr>
             </thead>
             <tbody>
-              {filteredTransactions.map(transaction => (
-                <tr key={transaction.id} className={getRowClassName(transaction)}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selectedTransactions.has(transaction.id)}
-                      onChange={() => toggleTransaction(transaction.id)}
-                      disabled={transaction.status !== 'unmatched'}
-                    />
-                  </td>
-                  <td className="account-badge">
-                    {getAccountAbbreviation(transaction.accounts?.name)}
-                  </td>
-                  <td>
-                    {(() => {
-                      const [year, month, day] = transaction.transaction_date.split('-')
-                      return `${day}/${month}/${year}`
-                    })()}
-                  </td>
-                  <td>{transaction.description}</td>
-                  <td className={transaction.transaction_type === 'credit' ? 'amount-incoming' : 'amount-outgoing'}>
-                    ${Math.abs(transaction.amount).toFixed(2)}
-                  </td>
-                  <td>{transaction.transaction_type === 'credit' ? '➕ In' : '➖ Out'}</td>
-                  <td>{renderCategoryCell(transaction)}</td>
-                  <td>{renderStatusCell(transaction)}</td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        onClick={() => setEditingTransaction(transaction)}
-                        className="btn-edit"
-                        title="Edit transaction details (date / vendor / amount)"
-                      >
-                        ✎
-                      </button>
-                      {transaction.status !== 'matched' && (
-                        <button
-                          onClick={() => setFinalizingTransaction(transaction)}
-                          className="btn-edit"
-                          title="Finalize & categorize — creates an expense row"
-                          style={{ background: '#16a34a', color: 'white', borderColor: '#16a34a' }}
-                        >
-                          ✓
-                        </button>
-                      )}
-                      {transaction.status !== 'matched' && (
-                        <button
-                          onClick={() => handleDeleteRow(transaction)}
-                          className="btn-edit"
-                          title="Delete this row (only available before finalizing)"
-                          style={{ background: '#dc2626', color: 'white', borderColor: '#dc2626' }}
-                        >
-                          🗑
-                        </button>
-                      )}
-                      {transaction.status === 'matched' && (() => {
-                        const exps = expensesMap.get(transaction.id) || []
-                        const needsCat = exps.some(isUncategorized)
-                        return (
-                          <button
-                            onClick={async () => {
-                              // Fetch the existing expense linked to this transaction
-                              const { data: exp, error: expErr } = await supabase
-                                .from('expenses')
-                                .select('*')
-                                .eq('bank_transaction_id', transaction.id)
-                                .maybeSingle()
-                              if (expErr || !exp) {
-                                alert('Could not find the expense linked to this transaction.')
-                                return
-                              }
-                              setRecategorizing({ transaction, expense: exp })
-                            }}
-                            className="btn-edit"
-                            title={needsCat
-                              ? '⚠ This expense still has placeholder category — click to set a real one'
-                              : 'Re-categorize — edit category, subcategory, reimbursable, etc.'}
-                            style={needsCat
-                              ? {
-                                  background: '#dc2626', color: 'white', borderColor: '#dc2626',
-                                  boxShadow: '0 0 0 3px rgba(220, 38, 38, 0.2)',
-                                }
-                              : { background: '#f59e0b', color: 'white', borderColor: '#f59e0b' }
-                            }
-                          >
-                            ↻
-                          </button>
-                        )
-                      })()}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+              {groupBy === 'category'
+                ? groupedTransactions.map(g => (
+                    <Fragment key={`grp-${g.key}`}>
+                      <tr className="parser-group-header">
+                        <td colSpan={9} style={{
+                          background: '#eef2f7', fontWeight: 700, fontSize: 13, color: '#1f2937',
+                          padding: '8px 10px', borderTop: '2px solid #cbd5e1',
+                        }}>
+                          {g.label}
+                          <span style={{ fontWeight: 400, color: '#475569', marginLeft: 8 }}>
+                            {g.rows.length} row{g.rows.length === 1 ? '' : 's'}
+                            {g.inTotal > 0 && ` · in €${g.inTotal.toFixed(2)}`}
+                            {g.outTotal > 0 && ` · out €${g.outTotal.toFixed(2)}`}
+                            {g.pending > 0 && ` · ${g.pending} pending`}
+                          </span>
+                        </td>
+                      </tr>
+                      {g.rows.map(transaction => renderRow(transaction))}
+                    </Fragment>
+                  ))
+                : filteredTransactions.map(transaction => renderRow(transaction))}
             </tbody>
           </table>
         )}
