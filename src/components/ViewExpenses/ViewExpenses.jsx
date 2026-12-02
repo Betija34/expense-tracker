@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from 'react'
 import * as XLSX from 'xlsx'
 import { supabase } from '../../supabaseClient'
 import { FinalizeTransaction } from '../BankParser/FinalizeTransaction'
-import { LinkInterCompanyModal } from '../LinkInterCompany/LinkInterCompanyModal'
+import { LinkTransferFlow } from '../LinkInterCompany/LinkTransferFlow'
 import { EditManualExpenseModal } from './EditManualExpenseModal'
 import { PrintLetterhead } from '../PrintLetterhead/PrintLetterhead'
 import { useIsCurrentPeriodLocked } from '../../lib/useIsCurrentPeriodLocked'
@@ -1089,7 +1089,7 @@ export function ViewExpenses({ selectedCompany, selectedMonth, selectedYear, onS
           intercompany expense. Handles both initial linking (when unlinked)
           and viewing/unlinking (when already paired). */}
       {linkingExpense && (
-        <LinkInterCompanyModal
+        <LinkTransferFlow
           expense={linkingExpense}
           currentCompany={selectedCompany}
           onClose={() => setLinkingExpense(null)}

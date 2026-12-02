@@ -6,6 +6,17 @@ import { FinalizeTransaction } from './FinalizeTransaction'
 import { useConfirm } from '../../lib/useConfirm'
 import { useIsCurrentPeriodLocked } from '../../lib/useIsCurrentPeriodLocked'
 import { buildCategorySuggester } from '../../lib/categorySuggest'
+import { LinkTransferFlow } from '../LinkInterCompany/LinkTransferFlow'
+
+// Transfer categories whose two legs are linked (inter-company and
+// current account ↔ Mastercard). After finalizing one of these, the link
+// window opens straight away.
+const LINKED_TRANSFER_CATEGORIES = new Set([
+  'Transfers to Connected Accounts',
+  'Intercompany Funding',
+  'Movement Between Accounts',
+  'Movement Between Accounts (in)',
+])
 import './BankParser.css'
 
 // Helper: build a [start, nextMonthStart) date range so we can filter
@@ -31,6 +42,19 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
   // Category auto-suggest: pending bank_tx_id → suggestion (see lib/categorySuggest.js).
   // Read-only pre-fill shown in blue; nothing is saved until the user saves Finalize.
   const [suggestionsMap, setSuggestionsMap] = useState(new Map())
+  // Transfer just finalized → link window for its other leg.
+  const [linkingTransfer, setLinkingTransfer] = useState(null)
+  const offerTransferLink = async (res) => {
+    if (!res?.expenseId) return
+    const { data: exp } = await supabase
+      .from('expenses')
+      .select('id, reference_number, vendor, description, amount, date, direction, company_id, account_id, linked_expense_id, subcategory_name, accounts(name), expense_categories(name)')
+      .eq('id', res.expenseId)
+      .maybeSingle()
+    if (exp && !exp.linked_expense_id && LINKED_TRANSFER_CATEGORIES.has(exp.expense_categories?.name)) {
+      setLinkingTransfer(exp)
+    }
+  }
   const [uncategorizedIds, setUncategorizedIds] = useState({ out: null, in: null })
   const [bulkApproving, setBulkApproving] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
@@ -826,9 +850,10 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           companyName={selectedCompany}
           suggestion={suggestionsMap.get(finalizingTransaction.id) || null}
           onClose={() => setFinalizingTransaction(null)}
-          onSave={() => {
+          onSave={(res) => {
             loadTransactions()
             if (onStatusChange) onStatusChange()
+            offerTransferLink(res)
           }}
         />
       )}
@@ -840,7 +865,20 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           companyName={selectedCompany}
           existingExpense={recategorizing.expense}
           onClose={() => setRecategorizing(null)}
-          onSave={() => {
+          onSave={(res) => {
+            loadTransactions()
+            if (onStatusChange) onStatusChange()
+            offerTransferLink(res)
+          }}
+        />
+      )}
+
+      {linkingTransfer && (
+        <LinkTransferFlow
+          expense={linkingTransfer}
+          currentCompany={selectedCompany}
+          onClose={() => setLinkingTransfer(null)}
+          onSaved={() => {
             loadTransactions()
             if (onStatusChange) onStatusChange()
           }}

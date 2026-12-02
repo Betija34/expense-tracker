@@ -1253,6 +1253,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
         expected_travel_month: form.expected_travel_month || null,
       }
 
+      let savedExpenseId = isEditMode ? existingExpense.id : null
       if (isEditMode) {
         // UPDATE existing expense
         const { error: updErr } = await supabase
@@ -1277,6 +1278,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
           .select('id')
           .single()
         if (insertErr) throw insertErr
+        savedExpenseId = inserted.id
 
         const { error: updateErr } = await supabase
           .from('bank_transactions')
@@ -1313,7 +1315,9 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
         }
       }
 
-      onSave && onSave()
+      // Report which expense was saved, so the caller can offer to link a
+      // transfer to its other leg straight away.
+      onSave && onSave({ expenseId: savedExpenseId, created: !isEditMode })
       onClose && onClose()
     } catch (err) {
       console.error('Finalize error:', err)

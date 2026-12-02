@@ -49,7 +49,42 @@ const INTRACOMPANY_OPPOSITE = {
 // Either side counts as an "intra-company" expense for the modal's purposes.
 const INTRACOMPANY_CATEGORIES = new Set(Object.keys(INTRACOMPANY_OPPOSITE))
 
-export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSaved }) {
+// Short company name used in subcategory names ("From Rabona — Direct Transfer").
+const shortCompany = (name) => (String(name || '').startsWith('Rabona') ? 'Rabona' : name)
+
+// Category + subcategory the OTHER leg of a transfer should get, from this
+// leg's category + subcategory (as booked in the tracker):
+//   Rabona  Transfers to Connected Accounts › Transfers to Espargos
+//     ↔ Espargos Intercompany Funding › From Rabona — Direct Transfer
+//   Movement Between Accounts › Current Account → Mastercard Account
+//     ↔ Movement Between Accounts (in) › Mastercard Account ← Current Account
+export function counterpartCategoryFor({ categoryName, subcategoryName, currentCompany }) {
+  const sub = String(subcategoryName || '')
+  const me = shortCompany(currentCompany)
+  if (categoryName === 'Transfers to Connected Accounts') {
+    return {
+      category: 'Intercompany Funding', direction: 'in',
+      subcategory: /on behalf/i.test(sub) ? `From ${me} — Payment on Behalf` : `From ${me} — Direct Transfer`,
+    }
+  }
+  if (categoryName === 'Intercompany Funding') {
+    return { category: 'Transfers to Connected Accounts', direction: 'out', subcategory: `Transfers to ${me}` }
+  }
+  if (categoryName === 'Movement Between Accounts') {
+    const m = sub.split('→').map(t => t.trim())
+    return { category: 'Movement Between Accounts (in)', direction: 'in', subcategory: m.length === 2 ? `${m[1]} ← ${m[0]}` : '' }
+  }
+  if (categoryName === 'Movement Between Accounts (in)') {
+    const m = sub.split('←').map(t => t.trim())
+    return { category: 'Movement Between Accounts', direction: 'out', subcategory: m.length === 2 ? `${m[1]} → ${m[0]}` : '' }
+  }
+  return null
+}
+
+export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSaved, onFinalizeOther }) {
+  // Bank rows of the other leg that are imported but NOT finalized yet.
+  // Shown only when the parent can open their Finalize window (onFinalizeOther).
+  const [pendingBank, setPendingBank] = useState([])
   const [otherCompany, setOtherCompany] = useState(null)
   const [candidates, setCandidates] = useState([])
   const [currentLink, setCurrentLink] = useState(null) // the already-linked counterpart, if any
@@ -113,7 +148,7 @@ export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSave
     let cancelled = false
     const load = async () => {
       try {
-        setLoading(true); setError(null)
+        setLoading(true); setError(null); setPendingBank([])
 
         if (!linkMode) {
           setError(`"${myCategoryName}" is not a linkable category. Linking applies to: ` +
@@ -182,6 +217,19 @@ export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSave
             .order('date', { ascending: true })
           if (candErr) throw candErr
           if (!cancelled) setCandidates(cands || [])
+          if (onFinalizeOther) {
+            const { data: bank } = await supabase
+              .from('bank_transactions')
+              .select('*, accounts(name)')
+              .eq('company_id', other.id)
+              .neq('status', 'matched')
+              .in('amount', amountVariants)
+              .eq('transaction_type', oppositeDirection === 'in' ? 'credit' : 'debit')
+              .gte('transaction_date', dateWindow.start)
+              .lte('transaction_date', dateWindow.end)
+              .order('transaction_date', { ascending: true })
+            if (!cancelled) setPendingBank((bank || []).map(b => ({ ...b, _companyId: other.id, _companyName: other.name })))
+          }
         } else if (linkMode === 'intra') {
           // Intra-company: SAME company, OPPOSITE intra category, DIFFERENT account.
           //   - This row is "Movement Between Accounts"      → look for "Movement Between Accounts (in)"
@@ -223,6 +271,21 @@ export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSave
           const { data: cands, error: candErr } = await query
           if (candErr) throw candErr
           if (!cancelled) setCandidates(cands || [])
+          if (onFinalizeOther) {
+            let bq = supabase
+              .from('bank_transactions')
+              .select('*, accounts(name)')
+              .eq('company_id', expense.company_id)
+              .neq('status', 'matched')
+              .in('amount', amountVariants)
+              .eq('transaction_type', oppositeDirection === 'in' ? 'credit' : 'debit')
+              .gte('transaction_date', dateWindow.start)
+              .lte('transaction_date', dateWindow.end)
+              .order('transaction_date', { ascending: true })
+            if (expense.account_id) bq = bq.neq('account_id', expense.account_id)
+            const { data: bank } = await bq
+            if (!cancelled) setPendingBank((bank || []).map(b => ({ ...b, _companyId: expense.company_id, _companyName: currentCompany })))
+          }
         }
       } catch (err) {
         if (!cancelled) setError(err.message || 'Failed to load link data')
@@ -441,6 +504,51 @@ export function LinkInterCompanyModal({ expense, currentCompany, onClose, onSave
                     })}
                   </tbody>
                 </table>
+              )}
+
+              {onFinalizeOther && pendingBank.length > 0 && (
+                <div style={{ marginTop: 16, padding: 12, borderRadius: 6, background: '#eff6ff', border: '1px solid #93c5fd' }}>
+                  <div style={{ fontWeight: 600, color: '#1d4ed8', marginBottom: 4 }}>
+                    Imported in the Bank Parser but not finalized yet
+                    {linkMode === 'intra' ? ` (${currentCompany}, other account)` : ` (${pendingBank[0]._companyName})`}:
+                  </div>
+                  <div style={{ fontSize: 12, color: '#1e40af', marginBottom: 8 }}>
+                    "Finalize &amp; link" opens its Finalize window with the matching category filled in.
+                    Check it and save: the two entries are then linked automatically.
+                  </div>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
+                    <tbody>
+                      {pendingBank.map(b => (
+                        <tr key={b.id} style={{ borderBottom: '1px solid #dbeafe' }}>
+                          <td style={{ padding: '6px', whiteSpace: 'nowrap' }}>{formatDate(b.transaction_date)}</td>
+                          {linkMode === 'intra' && <td style={{ padding: '6px' }}>{b.accounts?.name || '—'}</td>}
+                          <td style={{ padding: '6px' }}>{b.description}</td>
+                          <td style={{ padding: '6px', textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{formatAmount(b.amount)}</td>
+                          <td style={{ padding: '6px', textAlign: 'right' }}>
+                            <button
+                              onClick={() => onFinalizeOther({
+                                bankTransaction: b,
+                                companyId: b._companyId,
+                                companyName: b._companyName,
+                                counterpart: counterpartCategoryFor({
+                                  categoryName: myCategoryName,
+                                  subcategoryName: expense.subcategory_name,
+                                  currentCompany,
+                                }),
+                              })}
+                              style={{
+                                padding: '6px 12px', background: '#1d4ed8', color: 'white',
+                                border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 13, whiteSpace: 'nowrap',
+                              }}
+                            >
+                              ✓ Finalize &amp; link
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           )}
