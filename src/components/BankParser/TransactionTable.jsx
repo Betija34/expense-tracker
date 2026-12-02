@@ -65,6 +65,10 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
       .select('id, reference_number, vendor, description, amount, date, direction, company_id, account_id, linked_expense_id, subcategory_name, accounts(name), expense_categories(name)')
       .eq('id', res.expenseId)
       .maybeSingle()
+    // "Payment Made on Behalf of ..." gets its other leg created and linked
+    // automatically (lib/paymentOnBehalf.js), with no bank line on the other
+    // side, so there is nothing to link by hand.
+    if (/on behalf/i.test(exp?.subcategory_name || '')) return
     if (exp && !exp.linked_expense_id && LINKED_TRANSFER_CATEGORIES.has(exp.expense_categories?.name)) {
       setLinkingTransfer(exp)
     }
