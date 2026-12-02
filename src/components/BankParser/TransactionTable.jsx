@@ -39,6 +39,9 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
   const [groupBy, setGroupByState] = useState(() => {
     try { return localStorage.getItem('bankParserGroupBy') || 'date' } catch { return 'date' }
   })
+  // Show one account only ('' = all accounts). Reset when company/month changes.
+  const [accountFilter, setAccountFilter] = useState('')
+  useEffect(() => { setAccountFilter('') }, [selectedCompany, selectedMonth, selectedYear])
   // One category to look at (with the "No suggestion yet" rows after it).
   const [focusCategory, setFocusCategory] = useState('')
   const setGroupBy = (v) => {
@@ -591,6 +594,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
 
   // Filter transactions based on selected filter
   const filteredTransactions = transactions.filter(t => {
+    if (accountFilter && (t.accounts?.name || '') !== accountFilter) return false
     if (filterStatus === 'matched') return t.status === 'matched'
     if (filterStatus === 'unmatched') return t.status === 'unmatched'
     if (filterStatus === 'needs-category') {
@@ -601,8 +605,53 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
     return true
   })
 
+  // ----- Account order and transfer pairs -----
+  // Current account rows first, then Mastercard. A transfer between the two
+  // accounts (same 9-digit bank reference, same amount, opposite direction)
+  // is kept together: the second account's leg goes directly under the
+  // first account's leg, marked ⇄.
+  const accountNames = [...new Set(transactions.map(t => t.accounts?.name).filter(Boolean))]
+    .sort((a, b) => (/master/i.test(a) - /master/i.test(b)) || a.localeCompare(b))
+  const accountRank = (t) => {
+    const i = accountNames.indexOf(t.accounts?.name)
+    return i < 0 ? 99 : i
+  }
+  const refsOf = (text) => String(text || '').match(/(?<!\d)\d{9}(?!\d)/g) || []
+  const orderRows = (rows, dateAsc) => {
+    const byDate = (a, b) => dateAsc
+      ? (a.transaction_date || '').localeCompare(b.transaction_date || '')
+      : (b.transaction_date || '').localeCompare(a.transaction_date || '')
+    const sorted = [...rows].sort((a, b) => accountRank(a) - accountRank(b) || byDate(a, b))
+    // Pair each later-account leg with an earlier-account leg.
+    const attachedTo = new Map()   // later leg id → earlier leg id
+    const attachments = new Map()  // earlier leg id → [later legs]
+    for (const later of sorted) {
+      const myRefs = refsOf(later.description)
+      if (!myRefs.length) continue
+      const amt = Math.abs(Number(later.amount || 0))
+      const partner = sorted.find(e =>
+        e.id !== later.id && accountRank(e) < accountRank(later) && !attachments.has(e.id) &&
+        e.transaction_type !== later.transaction_type &&
+        Math.abs(Math.abs(Number(e.amount || 0)) - amt) < 0.005 &&
+        refsOf(e.description).some(r => myRefs.includes(r)))
+      if (partner) {
+        attachedTo.set(later.id, partner.id)
+        attachments.set(partner.id, [later])
+      }
+    }
+    const out = []
+    for (const t of sorted) {
+      if (attachedTo.has(t.id)) continue
+      out.push({ t, paired: false })
+      for (const a of attachments.get(t.id) || []) out.push({ t: a, paired: true })
+    }
+    return out
+  }
+
   // ----- Group by category (toggle above the table) -----
   const NO_SUGGESTION = 'No suggestion yet'
+  // Both legs of a transfer between own accounts in one group.
+  const MERGED_GROUPS = { 'Movement Between Accounts (in)': 'Movement Between Accounts' }
   // Pending rows: their suggested category. Finalized rows: the saved
   // category (split rows: "Split"). No suggestion: "No suggestion yet".
   const groupLabelFor = (t) => {
@@ -611,11 +660,12 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
       if (exps.length > 1) return 'Split transactions'
       const e = exps[0]
       if (!e) return 'Finalized (no category)'
-      return e.expense_categories?.name || 'No category'
+      const n = e.expense_categories?.name || 'No category'
+      return MERGED_GROUPS[n] || n
     }
     const sg = suggestionsMap.get(t.id)
     if (!sg || !sg.category_name) return NO_SUGGESTION
-    return sg.category_name
+    return MERGED_GROUPS[sg.category_name] || sg.category_name
   }
   const groupedTransactions = (() => {
     if (groupBy !== 'category') return []
@@ -630,7 +680,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
       if (t.status !== 'matched') g.pending++
     }
     let groups = [...map.values()]
-    for (const g of groups) g.rows.sort((a, b) => (a.transaction_date || '').localeCompare(b.transaction_date || ''))
+    for (const g of groups) g.ordered = orderRows(g.rows, true)
     // One category chosen: that category, then right after it the rows with
     // no suggestion at all (some of them may belong to it too).
     if (focusCategory && focusCategory !== NO_SUGGESTION) {
@@ -658,8 +708,10 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
       .sort((a, b) => (a[0] === NO_SUGGESTION) - (b[0] === NO_SUGGESTION) || a[0].localeCompare(b[0]))
   })()
 
-  const renderRow = (transaction) => (
-                <tr key={transaction.id} className={getRowClassName(transaction)}>
+  const renderRow = (transaction, paired = false) => (
+                <tr key={transaction.id} className={getRowClassName(transaction)}
+                  style={paired ? { boxShadow: 'inset 4px 0 0 #6366f1' } : undefined}
+                  title={paired ? 'Other leg of the transfer above (same bank reference)' : undefined}>
                   <td>
                     <input
                       type="checkbox"
@@ -669,7 +721,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
                     />
                   </td>
                   <td className="account-badge">
-                    {getAccountAbbreviation(transaction.accounts?.name)}
+                    {paired ? '⇄ ' : ''}{getAccountAbbreviation(transaction.accounts?.name)}
                   </td>
                   <td>
                     {(() => {
@@ -767,6 +819,23 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           )}
         </div>
       </div>
+
+      {/* Account filter (only when the month has more than one account) */}
+      {accountNames.length > 1 && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '6px 0', fontSize: 13 }}>
+          <strong>Account:</strong>
+          {[['', 'All'], ...accountNames.map(n => [n, `${getAccountAbbreviation(n)} · ${n}`])].map(([v, label]) => (
+            <button
+              key={v || 'all'}
+              type="button"
+              onClick={() => setAccountFilter(v)}
+              className={`filter-btn ${accountFilter === v ? 'active' : ''}`}
+            >
+              {label} ({v ? transactions.filter(t => t.accounts?.name === v).length : transactions.length})
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Group by */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '6px 0', fontSize: 13 }}>
@@ -948,10 +1017,10 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
                           </span>
                         </td>
                       </tr>
-                      {g.rows.map(transaction => renderRow(transaction))}
+                      {g.ordered.map(({ t, paired }) => renderRow(t, paired))}
                     </Fragment>
                   ))
-                : filteredTransactions.map(transaction => renderRow(transaction))}
+                : orderRows(filteredTransactions, false).map(({ t, paired }) => renderRow(t, paired))}
             </tbody>
           </table>
         )}
