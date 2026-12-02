@@ -14,6 +14,10 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
   const isLocked = useIsCurrentPeriodLocked()
   const [files, setFiles] = useState([])
   const [uploading, setUploading] = useState(false)
+  // Account to use when the account number cannot be read from the file
+  // (e.g. screenshots of the 1bank screen: Tesseract skips the large account
+  // number heading). '' = detect from the statement only.
+  const [manualAccountType, setManualAccountType] = useState('')
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
   const [processingStatus, setProcessingStatus] = useState('')
@@ -27,6 +31,7 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
     setError(null)
     setSuccess(null)
     setProcessingStatus('')
+    setManualAccountType('')
   }, [selectedCompany, selectedMonth, selectedYear])
 
   const handleDragOver = (e) => {
@@ -315,7 +320,7 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
 
           const text = result.data.text
           const transactions = extractTransactions(text)
-          const { accountNumber, accountType, company: detectedCompany } = extractAccountNumber(text)
+          let { accountNumber, accountType, company: detectedCompany } = extractAccountNumber(text)
 
           // DEBUG: always dump the raw OCR'd text + extracted transaction list +
           // partial date/amount matches. Lets us spot missing rows (e.g. when
@@ -333,8 +338,30 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
           console.warn(`Euro-format amounts (1.234,56) in text: ${amountEU.length}`, amountEU.slice(0, 12))
           console.warn(`US-format amounts (1,234.56) in text: ${amountUS.length}`, amountUS.slice(0, 12))
 
+          if (accountNumber && manualAccountType && accountType !== manualAccountType) {
+            throw new Error(
+              `The statement shows account ${accountNumber} (${accountType}), but "${manualAccountType}" is chosen ` +
+              `under Account. Choose the right account (or "Detect from statement") and upload again.`
+            )
+          }
           if (!accountNumber) {
-            throw new Error('Could not identify account number in statement. Ensure this is a valid Rabona Holdings or Espargos bank statement.')
+            if (manualAccountType) {
+              // User chose the account explicitly.
+              accountType = manualAccountType
+              accountNumber = 'chosen manually'
+              detectedCompany = selectedCompany
+            } else if (selectedCompany === 'Espargos') {
+              // Espargos has ONE bank account (357035271533), so there is
+              // nothing to choose.
+              accountType = 'Current Account'
+              accountNumber = '357035271533'
+              detectedCompany = 'Espargos'
+            } else {
+              throw new Error(
+                'Could not read the account number in this file. Choose the account under "Account" ' +
+                '(Current account or Mastercard) and upload again.'
+              )
+            }
           }
 
           // Warn (but don't block) if the detected statement company doesn't match
@@ -646,6 +673,24 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
               </li>
             ))}
           </ul>
+
+          <div style={{ margin: '8px 0', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label htmlFor="upload-account-type"><strong>Account:</strong></label>
+            <select
+              id="upload-account-type"
+              value={manualAccountType}
+              onChange={(e) => setManualAccountType(e.target.value)}
+              style={{ padding: '4px 6px', fontSize: 13 }}
+            >
+              <option value="">Detect from statement</option>
+              <option value="Current Account">Current account{selectedCompany === 'Espargos' ? '' : ' (RCC)'}</option>
+              {selectedCompany !== 'Espargos' && <option value="Mastercard">Mastercard (RMC)</option>}
+            </select>
+            <span style={{ color: '#6b7280', fontSize: 12 }}>
+              Used only when the account number cannot be read from the file (e.g. screenshots of the 1bank screen).
+              {selectedCompany === 'Espargos' && ' Espargos has one account, so it is used automatically.'}
+            </span>
+          </div>
 
           <button
             onClick={handleUpload}
