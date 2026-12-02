@@ -278,6 +278,9 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
         .map(a => a.map(i => `${i.number} (${i.client_name})`).join(' + ')).join('; ')}` : '')}
         style={{ color: SUGGESTED_BLUE, fontSize: 12, fontWeight: 600 }}>
         {categoryLabel(s.category_name, s.subcategory_name)}
+        {s.needsShareholder && (
+          <span style={{ marginLeft: 6, color: '#92400e', fontWeight: 600, whiteSpace: 'nowrap' }}>› choose YK / BK</span>
+        )}
         {s.invoiceMatch && (
           <span style={{ fontWeight: 400 }}> · inv {s.invoice_number}</span>
         )}

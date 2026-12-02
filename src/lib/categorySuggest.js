@@ -196,7 +196,7 @@ export async function buildCategorySuggester(companyId) {
   const empty = () => null
   if (!companyId) return empty
 
-  const [categories, subcategories, expenses, bankTxs, invoices, clients] = await Promise.all([
+  const [categories, subcategories, expenses, bankTxs, invoices, clients, companies, accounts, allBankTxs] = await Promise.all([
     fetchAll(() => supabase
       .from('expense_categories')
       .select('id, name, is_active, direction')
@@ -227,10 +227,112 @@ export async function buildCategorySuggester(companyId) {
       .select('id, trade_name')
       .eq('company_id', companyId)
       .order('id')),
+    fetchAll(() => supabase.from('companies').select('id, name').order('id')),
+    fetchAll(() => supabase.from('accounts').select('id, name, company_id').order('id')),
+    // Every bank line of BOTH companies, to recognise the other leg of a
+    // transfer (lib comment on detectTransfer below).
+    fetchAll(() => supabase
+      .from('bank_transactions')
+      .select('id, company_id, account_id, transaction_date, amount, transaction_type, description')
+      .order('id')),
   ])
 
   const catById = new Map(categories.map(c => [c.id, c]))
   const descByTxId = new Map(bankTxs.map(b => [b.id, b.description]))
+
+  // ---- Transfers between Rabona and Espargos, and between own accounts ----
+  // The receiving side's bank line often does not say who sent the money
+  // (Espargos: "1Bank - Credit Advice BOC Transfer ESPARGOS LTD" looks the
+  // same for a transfer from Rabona and from a shareholder). The other leg
+  // tells: an opposite bank line for the same amount within 5 days whose
+  // PAYING side names the receiving company ("... BOC Transfer ESPARGOS LTD"
+  // on Rabona's current account; "... BOC Transfer RABONA HOLDIN..." for
+  // Rabona's current account → Mastercard).
+  const companyById = new Map(companies.map(c => [c.id, c]))
+  const accountById = new Map(accounts.map(a => [a.id, a]))
+  const shortName = (name) => (String(name || '').startsWith('Rabona') ? 'Rabona' : String(name || ''))
+  const firstWord = (name) => String(name || '').split(/\s+/)[0].toLowerCase()
+  const accountLabel = (acc) => (/master/i.test(acc?.name || '') ? 'Mastercard Account' : 'Current Account')
+  const findCat = (name, direction) => categories.find(c => c.name === name && c.is_active && c.direction === direction)
+  const findSub = (cat, name) => (cat && name ? subcategories.find(sc => sc.category_id === cat.id && sc.name === name) : null)
+  const dayDiff = (a, b) => Math.abs((new Date(a) - new Date(b)) / 86400000)
+  const TRANSFER_DAYS = 5
+  const REF_DAYS = 31
+  // Bank of Cyprus 9-digit transaction reference: a transfer between two of
+  // our accounts carries the SAME number on both statements (e.g. 293851538
+  // on Rabona's "Transfer ... ESPARGOS LTD" and on Espargos' "Credit
+  // Advice"). The same number can also repeat on unrelated lines of ONE
+  // account (a TIPS transfer and its fee, loan principal and interest), so a
+  // reference match also needs the same amount, opposite direction and a
+  // different company or account.
+  const refsOf = (text) => new Set(String(text || '').match(/(?<!\d)\d{9}(?!\d)/g) || [])
+
+  function detectTransfer(tx) {
+    const amt = Math.abs(Number(tx.amount || 0))
+    if (!amt || !tx.transaction_date) return null
+    const isIn = tx.transaction_type === 'credit'
+    const myRefs = refsOf(tx.description)
+    const sharesRef = (b) => [...refsOf(b.description)].some(r => myRefs.has(r))
+    const others = allBankTxs
+      .filter(b => b.id !== tx.id
+        && b.transaction_type !== tx.transaction_type
+        && Math.abs(Math.abs(Number(b.amount || 0)) - amt) < 0.005
+        && (b.company_id !== tx.company_id || (b.account_id && tx.account_id && b.account_id !== tx.account_id))
+        && b.transaction_date
+        && dayDiff(b.transaction_date, tx.transaction_date) <= (sharesRef(b) ? REF_DAYS : TRANSFER_DAYS))
+      .map(b => ({ b, ref: sharesRef(b) }))
+      // Same reference number first, then the closest date.
+      .sort((x, y) => (y.ref - x.ref) ||
+        (dayDiff(x.b.transaction_date, tx.transaction_date) - dayDiff(y.b.transaction_date, tx.transaction_date)))
+    for (const { b: o, ref } of others) {
+      const payer = isIn ? o : tx
+      const receiver = isIn ? tx : o
+      const payerText = String(payer.description || '').toLowerCase()
+      const receiverCompany = companyById.get(receiver.company_id)
+      if (!receiverCompany) continue
+      // Without a shared reference: between Rabona and Espargos the paying
+      // line must name the receiver; between two accounts of the SAME
+      // company a shared reference is required (a shareholder's cash deposit
+      // on the Mastercard can look like a transfer from the current account).
+      if (!ref) {
+        if (o.company_id === tx.company_id) continue
+        if (!payerText.includes(firstWord(receiverCompany.name))) continue
+      }
+      let catName, subName
+      if (o.company_id !== tx.company_id) {
+        const payerCompany = companyById.get(payer.company_id)
+        catName = isIn ? 'Intercompany Funding' : 'Transfers to Connected Accounts'
+        subName = isIn ? `From ${shortName(payerCompany?.name)} — Direct Transfer` : `Transfers to ${shortName(receiverCompany.name)}`
+      } else if (o.account_id && tx.account_id && o.account_id !== tx.account_id) {
+        const from = accountLabel(accountById.get(payer.account_id))
+        const to = accountLabel(accountById.get(receiver.account_id))
+        catName = isIn ? 'Movement Between Accounts (in)' : 'Movement Between Accounts'
+        subName = isIn ? `${to} ← ${from}` : `${from} → ${to}`
+      } else {
+        continue
+      }
+      const cat = findCat(catName, isIn ? 'in' : 'out')
+      if (!cat) continue
+      const sub = findSub(cat, subName)
+      const otherWhere = o.company_id !== tx.company_id
+        ? (companyById.get(o.company_id)?.name || 'the other company')
+        : (accountById.get(o.account_id)?.name || 'the other account')
+      return {
+        category_id: cat.id,
+        category_name: cat.name,
+        subcategory_id: sub ? sub.id : '',
+        subcategory_name: sub ? sub.name : '',
+        date: null,
+        reference_number: '',
+        vendor: '',
+        score: 1,
+        matchedOn: `transfer: ${ref ? 'same bank reference, ' : ''}matching ${isIn ? 'payment out' : 'payment in'} of €${amt.toFixed(2)} on ` +
+          `${o.transaction_date.split('-').reverse().join('/')} in ${otherWhere}`,
+        transferCounterpart: { bank_transaction_id: o.id, company_id: o.company_id, account_id: o.account_id },
+      }
+    }
+    return null
+  }
 
   // ---- Invoice pairing for incoming payments (lib/invoiceMatchSuggest.js) ----
   // Which client(s) each invoice number belongs to.
@@ -314,7 +416,7 @@ export async function buildCategorySuggester(companyId) {
   // this payer could be paying, for the pick list in the Finalize window.
   return function suggestWithCandidates(transaction) {
     const s = suggest(transaction)
-    if (!transaction || transaction.transaction_type !== 'credit') return s
+    if (!transaction || transaction.transaction_type !== 'credit' || s?.transferCounterpart) return s
     const c = candidatesFor({ description: transaction.description, date: transaction.transaction_date })
     if (!c.invoices.length) return s
     return { ...(s || {}), invoiceCandidates: c.invoices, payerKnown: c.payerKnown }
@@ -323,6 +425,13 @@ export async function buildCategorySuggester(companyId) {
   function suggest(transaction) {
     if (!transaction) return null
     const dir = transaction.transaction_type === 'credit' ? 'in' : 'out'
+
+    // A transfer between the two companies / own accounts wins over
+    // everything else (history, fixed rules, invoice pairing).
+    if (!isFeeLine(transaction.description)) {
+      const t = detectTransfer(transaction)
+      if (t) return t
+    }
 
     if (dir === 'out' && !isFeeLine(transaction.description)) {
       const rule = rules.find(r => r.test(transaction.description))
@@ -381,6 +490,48 @@ export async function buildCategorySuggester(companyId) {
       }
     }
 
+    const byHistory = historySuggest(transaction, dir)
+
+    // Incoming BOC transfer ("1Bank - Credit Advice ...") that is neither a
+    // transfer from the other company / own account (no matching bank line)
+    // nor an invoice payment: money from a shareholder. Suggest Shareholder
+    // Funding with the shareholder LEFT EMPTY, so it is always chosen by hand
+    // (Betija, 2 Dec 2026). NOT for refunds (refund / credit voucher /
+    // reversal / chargeback wording, or an airline), and not when the line
+    // names someone other than the company itself who was booked as something
+    // else before: then the history wins.
+    if (dir === 'in' && /credit\s+advice/i.test(transaction.description || '')) {
+      const text = String(transaction.description || '')
+      const isRefund = /\b(refund|credit\s*vouch|voucher|reversal|reversed|chargeback|return\s+of\s+funds)\b/i.test(text)
+        || isAirlinePayment(text.replace(/credit\s+advice/ig, ''))
+      const ownWords = payeeTokens(companyById.get(transaction.company_id)?.name || '')
+      const otherWords = [...payeeTokens(text)].filter(w => !ownWords.has(w) && !['holdin', 'holdings'].includes(w))
+      const namedElsewhere = byHistory && otherWords.length > 0 &&
+        byHistory.category_name !== 'Shareholder Funding' && byHistory.score >= 0.5
+      if (isRefund) return byHistory
+      if (!namedElsewhere) {
+        const sf = categories.find(c => c.name === 'Shareholder Funding' && c.is_active && c.direction === 'in')
+        if (sf) {
+          return {
+            category_id: sf.id,
+            category_name: sf.name,
+            subcategory_id: '',
+            subcategory_name: '',
+            date: null,
+            reference_number: '',
+            vendor: '',
+            score: 1,
+            matchedOn: 'incoming bank transfer with no matching transfer or invoice: choose the shareholder (YK / BK)',
+            needsShareholder: true,
+          }
+        }
+      }
+    }
+    return byHistory
+  }
+
+  // Closest earlier booking of the same payee (same company, same direction).
+  function historySuggest(transaction, dir) {
     const tokens = payeeTokens(transaction.description)
     if (!tokens.size) return null
 
