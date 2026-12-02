@@ -233,9 +233,11 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
     }
     const s = suggestionsMap.get(transaction.id)
     if (!s) return <span style={{ color: '#9ca3af' }} title="New payee, no earlier category to suggest">—</span>
-    const tip = `Suggested: last used ${fmtDmy(s.date)}` +
-      (s.reference_number ? ` (${s.reference_number})` : '') +
-      `, matched on ${s.matchedOn}. Click ✓ to check and save.`
+    const tip = (s.date
+      ? `Suggested: last used ${fmtDmy(s.date)}` +
+        (s.reference_number ? ` (${s.reference_number})` : '') +
+        `, matched on ${s.matchedOn}.`
+      : `Suggested by the ${s.matchedOn}.`) + ' Click ✓ to check and save.'
     return (
       <span title={tip} style={{ color: SUGGESTED_BLUE, fontSize: 12, fontWeight: 600 }}>
         {categoryLabel(s.category_name, s.subcategory_name)}

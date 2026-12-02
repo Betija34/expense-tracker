@@ -2034,10 +2034,11 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
               background: '#eff6ff', border: '1px solid #93c5fd',
               color: '#1d4ed8', fontSize: 12,
             }}>
-              <strong>Suggested category</strong> (shown in blue), taken from the last payment
-              to this payee{activeSuggestion.date ? ` on ${activeSuggestion.date.split('-').reverse().join('/')}` : ''}
-              {activeSuggestion.reference_number ? ` (${activeSuggestion.reference_number})` : ''}.
-              Check it, change it if it is wrong, then save.
+              <strong>Suggested category</strong> (shown in blue), {activeSuggestion.date
+                ? <>taken from the last payment to this payee on {activeSuggestion.date.split('-').reverse().join('/')}
+                    {activeSuggestion.reference_number ? ` (${activeSuggestion.reference_number})` : ''}.</>
+                : <>by the {activeSuggestion.matchedOn}.</>}
+              {' '}Check it, change it if it is wrong, then save.
             </div>
           )}
           {!isSplit && (

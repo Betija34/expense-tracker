@@ -74,6 +74,32 @@ function similarity(a, b) {
   return shared / (a.size + b.size - shared)
 }
 
+// Airline rule (Betija, 2 Dec 2026): any OUTGOING payment to an airline is
+// suggested as Travel Expenses > Transportation, whatever it was booked as
+// before. If it was really a shareholder's personal expense she changes it.
+// Matched as whole words on the letters-only description; card admin fees
+// that merely mention an airline are left to the normal matching.
+const AIRLINE_NAMES = [
+  'airline', 'airlines', 'airways',
+  'cyprus airways', 'aegean', 'olympic air', 'sky express', 'skyexpress',
+  'el al', 'elal', 'israir', 'arkia',
+  'ryanair', 'wizz air', 'wizzair', 'easyjet', 'transavia', 'volotea',
+  'eurowings', 'lufthansa', 'austrian', 'swiss intl', 'swiss international',
+  'condor', 'tus airways', 'blue bird', 'bluebird', 'smartwings',
+  'turkish', 'pegasus', 'flypgs', 'british airways', 'klm', 'air france',
+  'emirates', 'ita airways', 'air serbia', 'lot polish', 'tarom',
+]
+const AIRLINE_EXCLUDE = ['cardtxnadmin', 'fee', 'fees', 'commission']
+const AIRLINE_CATEGORY = 'Travel Expenses'
+const AIRLINE_SUBCATEGORY = 'Transportation'
+
+function isAirlinePayment(text) {
+  if (!text) return false
+  const padded = ' ' + String(text).toLowerCase().replace(/[^\p{L}\d]+/gu, ' ').replace(/(\d)(\p{L})/gu, '$1 $2').replace(/\d+/g, ' ').replace(/\s+/g, ' ').trim() + ' '
+  if (AIRLINE_EXCLUDE.some(w => padded.includes(` ${w} `))) return false
+  return AIRLINE_NAMES.some(a => padded.includes(` ${a} `))
+}
+
 // Supabase returns at most 1000 rows per request, so page through.
 async function fetchAll(buildQuery) {
   const PAGE = 1000
@@ -98,10 +124,14 @@ export async function buildCategorySuggester(companyId) {
   const empty = () => null
   if (!companyId) return empty
 
-  const [categories, expenses, bankTxs] = await Promise.all([
+  const [categories, subcategories, expenses, bankTxs] = await Promise.all([
     fetchAll(() => supabase
       .from('expense_categories')
       .select('id, name, is_active, direction')
+      .order('id')),
+    fetchAll(() => supabase
+      .from('expense_subcategories')
+      .select('id, category_id, name')
       .order('id')),
     fetchAll(() => supabase
       .from('expenses')
@@ -119,6 +149,10 @@ export async function buildCategorySuggester(companyId) {
 
   const catById = new Map(categories.map(c => [c.id, c]))
   const descByTxId = new Map(bankTxs.map(b => [b.id, b.description]))
+
+  const airlineCat = categories.find(c => c.name === AIRLINE_CATEGORY && c.is_active && c.direction === 'out')
+  const airlineSub = airlineCat && subcategories.find(
+    sc => sc.category_id === airlineCat.id && sc.name === AIRLINE_SUBCATEGORY)
 
   // Every usable past payment, per direction, with its word sets.
   const history = { in: [], out: [] }
@@ -148,6 +182,21 @@ export async function buildCategorySuggester(companyId) {
   return function suggest(transaction) {
     if (!transaction) return null
     const dir = transaction.transaction_type === 'credit' ? 'in' : 'out'
+
+    if (dir === 'out' && airlineCat && isAirlinePayment(transaction.description)) {
+      return {
+        category_id: airlineCat.id,
+        category_name: airlineCat.name,
+        subcategory_id: airlineSub ? airlineSub.id : '',
+        subcategory_name: airlineSub ? airlineSub.name : '',
+        date: null,
+        reference_number: '',
+        vendor: '',
+        score: 1,
+        matchedOn: 'airline rule (all airline payments are Travel Expenses)',
+      }
+    }
+
     const tokens = payeeTokens(transaction.description)
     if (!tokens.size) return null
 
