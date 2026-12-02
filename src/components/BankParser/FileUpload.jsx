@@ -162,6 +162,48 @@ export function FileUpload({ selectedCompany, selectedMonth, selectedYear, onUpl
       }
     }
 
+    // OCR often reads the number with spaces / dashes / dots in it
+    // ("357 035 271 533") or swaps look-alike characters next to digits
+    // (O→0, l/I/|→1, S→5, B→8). Retry on a cleaned-up copy of the text.
+    const cleaned = String(text || '')
+      .replace(/(?<=\d)[Oo](?=\d)|(?<=\d)[Oo]|[Oo](?=\d)/g, '0')
+      .replace(/(?<=\d)[lI|](?=\d)|(?<=\d)[lI|]|[lI|](?=\d)/g, '1')
+      .replace(/(?<=\d)S(?=\d)/g, '5')
+      .replace(/(?<=\d)B(?=\d)/g, '8')
+      .replace(/(?<=\d)[\s\-.]+(?=\d)/g, '')
+    for (const [accountNum, info] of Object.entries(accountMappings)) {
+      if (cleaned.includes(accountNum)) {
+        return { accountNumber: accountNum, accountType: info.type, company: info.company }
+      }
+    }
+
+    // One misread character: the large account number at the top of the
+    // 1bank online screen OCRs as e.g. "35/035271533" (the 7 read as "/").
+    // Accept a 12-character run that differs from exactly ONE known account
+    // number in at most one position.
+    const runs = cleaned.match(/[0-9A-Za-z\/|\\]{12}/g) || []
+    const near = new Set()
+    for (const run of runs) {
+      if ((run.match(/\d/g) || []).length < 10) continue
+      for (const accountNum of Object.keys(accountMappings)) {
+        let diff = 0
+        for (let i = 0; i < 12 && diff <= 1; i++) if (run[i] !== accountNum[i]) diff++
+        if (diff <= 1) near.add(accountNum)
+      }
+    }
+    if (near.size === 1) {
+      const accountNum = [...near][0]
+      const info = accountMappings[accountNum]
+      return { accountNumber: accountNum, accountType: info.type, company: info.company }
+    }
+
+    // Espargos has a single bank account, so a statement whose ACCOUNT NAME
+    // reads Espargos can only be that account. (Not "ESPARGOS LTD" anywhere:
+    // that also appears as beneficiary on Rabona statements.)
+    if (/account\s*name[^\n]*espargos/i.test(text)) {
+      return { accountNumber: '357035271533', accountType: 'Current Account', company: 'Espargos' }
+    }
+
     // If no account number found, return unknown
     return { accountNumber: null, accountType: 'Unknown', company: null }
   }
