@@ -5,6 +5,7 @@ import { EditTransaction } from './EditTransaction'
 import { FinalizeTransaction } from './FinalizeTransaction'
 import { useConfirm } from '../../lib/useConfirm'
 import { useIsCurrentPeriodLocked } from '../../lib/useIsCurrentPeriodLocked'
+import { buildCategorySuggester } from '../../lib/categorySuggest'
 import './BankParser.css'
 
 // Helper: build a [start, nextMonthStart) date range so we can filter
@@ -27,6 +28,9 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
   const [finalizingTransaction, setFinalizingTransaction] = useState(null)
   const [recategorizing, setRecategorizing] = useState(null) // { transaction, expense }
   const [expensesMap, setExpensesMap] = useState(new Map()) // bank_tx_id → [linked expenses]
+  // Category auto-suggest: pending bank_tx_id → suggestion (see lib/categorySuggest.js).
+  // Read-only pre-fill shown in blue; nothing is saved until the user saves Finalize.
+  const [suggestionsMap, setSuggestionsMap] = useState(new Map())
   const [uncategorizedIds, setUncategorizedIds] = useState({ out: null, in: null })
   const [bulkApproving, setBulkApproving] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
@@ -101,6 +105,26 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
       if (error) throw error
       setTransactions(data || [])
 
+      // Category suggestions for the PENDING rows. A failure here must never
+      // block the parser, so it is caught and simply shows no suggestions.
+      try {
+        const pending = (data || []).filter(t => t.status !== 'matched')
+        if (pending.length > 0) {
+          const suggest = await buildCategorySuggester(company.id)
+          const sMap = new Map()
+          for (const t of pending) {
+            const s = suggest(t)
+            if (s) sMap.set(t.id, s)
+          }
+          setSuggestionsMap(sMap)
+        } else {
+          setSuggestionsMap(new Map())
+        }
+      } catch (sugErr) {
+        console.error('Category suggestions failed:', sugErr)
+        setSuggestionsMap(new Map())
+      }
+
       // Also load linked expense refs for finalized transactions
       const finalizedIds = (data || []).filter(t => t.status === 'matched').map(t => t.id)
       if (finalizedIds.length > 0) {
@@ -109,7 +133,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           .select(`
             id, bank_transaction_id, reference_number,
             main_ref_seq, sub_ref_series, sub_ref_month, sub_ref_seq,
-            split_group_id, category_id,
+            split_group_id, category_id, subcategory_name,
             expense_categories(name)
           `)
           .in('bank_transaction_id', finalizedIds)
@@ -183,6 +207,43 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           {refs}
         </span>
         {needsCategoryChip}
+      </span>
+    )
+  }
+
+  // Category column.
+  //   Finalized → the saved category (normal black text).
+  //   Pending with a suggestion → the suggested category in BLUE, tagged
+  //     "suggested", until the user saves it through ✓ Finalize.
+  //   Pending, new payee → empty dash; the user picks the category in ✓.
+  const SUGGESTED_BLUE = '#1d4ed8'
+  const fmtDmy = (iso) => {
+    if (!iso) return ''
+    const [y, m, d] = String(iso).slice(0, 10).split('-')
+    return `${d}/${m}/${y}`
+  }
+  const categoryLabel = (name, sub) => (sub ? `${name} › ${sub}` : name)
+  const renderCategoryCell = (transaction) => {
+    if (transaction.status === 'matched') {
+      const exps = expensesMap.get(transaction.id) || []
+      if (exps.length === 0) return <span style={{ color: '#9ca3af' }}>—</span>
+      const labels = [...new Set(exps.map(e =>
+        categoryLabel(e.expense_categories?.name || '—', e.subcategory_name)))]
+      return <span style={{ color: '#111827', fontSize: 12 }}>{labels.join(', ')}</span>
+    }
+    const s = suggestionsMap.get(transaction.id)
+    if (!s) return <span style={{ color: '#9ca3af' }} title="New payee, no earlier category to suggest">—</span>
+    const tip = `Suggested: last used ${fmtDmy(s.date)}` +
+      (s.reference_number ? ` (${s.reference_number})` : '') +
+      `, matched on ${s.matchedOn}. Click ✓ to check and save.`
+    return (
+      <span title={tip} style={{ color: SUGGESTED_BLUE, fontSize: 12, fontWeight: 600 }}>
+        {categoryLabel(s.category_name, s.subcategory_name)}
+        <span style={{
+          marginLeft: 6, padding: '0 6px', borderRadius: 999,
+          background: '#dbeafe', border: '1px solid #93c5fd',
+          fontSize: 10, fontWeight: 600, whiteSpace: 'nowrap',
+        }}>suggested</span>
       </span>
     )
   }
@@ -612,6 +673,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
                 <th>Description</th>
                 <th>Amount</th>
                 <th>Type</th>
+                <th>Category</th>
                 <th>Status</th>
                 <th width="120">Actions</th>
               </tr>
@@ -641,6 +703,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
                     ${Math.abs(transaction.amount).toFixed(2)}
                   </td>
                   <td>{transaction.transaction_type === 'credit' ? '➕ In' : '➖ Out'}</td>
+                  <td>{renderCategoryCell(transaction)}</td>
                   <td>{renderStatusCell(transaction)}</td>
                   <td>
                     <div style={{ display: 'flex', gap: 4 }}>
@@ -733,6 +796,7 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
           transaction={finalizingTransaction}
           companyId={companyId}
           companyName={selectedCompany}
+          suggestion={suggestionsMap.get(finalizingTransaction.id) || null}
           onClose={() => setFinalizingTransaction(null)}
           onSave={() => {
             loadTransactions()

@@ -163,7 +163,7 @@ function ProjectPicker({ value, onChange, activeNames, inactiveNames, onAdd, pla
   )
 }
 
-export function FinalizeTransaction({ transaction, companyId, companyName, existingExpense, onClose, onSave }) {
+export function FinalizeTransaction({ transaction, companyId, companyName, existingExpense, suggestion = null, onClose, onSave }) {
   // Period-lock awareness — used in handleSave to refuse finalizing into
   // a closed period. We use the raw hook (not isCurrentLocked) because
   // the modal can be opened on a bank tx whose date is in a DIFFERENT
@@ -279,9 +279,11 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
   const initialCustomClient = ''
 
   const [form, setForm] = useState({
-    category_id:       isEditMode ? (existingExpense.category_id || '') : '',
-    subcategory_id:    isEditMode ? (existingExpense.subcategory_id || '') : '',
-    subcategory_name:  isEditMode ? (existingExpense.subcategory_name || '') : '',
+    // New rows start from the category auto-suggest (lib/categorySuggest.js)
+    // when there is one; the user checks it and saves, or changes it.
+    category_id:       isEditMode ? (existingExpense.category_id || '') : (suggestion?.category_id || ''),
+    subcategory_id:    isEditMode ? (existingExpense.subcategory_id || '') : (suggestion?.subcategory_id || ''),
+    subcategory_name:  isEditMode ? (existingExpense.subcategory_name || '') : (suggestion?.subcategory_name || ''),
     vendor:            isEditMode ? (existingExpense.vendor || '') : (transaction.description || ''),
     description:       isEditMode ? (existingExpense.description || '') : '',
     is_reimbursable:   isEditMode ? !!existingExpense.is_reimbursable : false,
@@ -515,6 +517,19 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
 
   const updatePortion = (key, patch) => {
     setPortions(prev => ({ ...prev, [key]: { ...prev[key], ...patch } }))
+  }
+
+  // Category auto-suggest state. Blue while the field still holds the
+  // suggested value; normal colour as soon as the user changes it.
+  const activeSuggestion = !isEditMode && suggestion ? suggestion : null
+  const categoryIsSuggested = !!activeSuggestion && !isSplit &&
+    form.category_id === activeSuggestion.category_id
+  const subcategoryIsSuggested = categoryIsSuggested &&
+    (form.subcategory_id || '') === (activeSuggestion.subcategory_id || '') &&
+    (form.subcategory_name || '') === (activeSuggestion.subcategory_name || '')
+  const SUGGESTED_STYLE = {
+    color: '#1d4ed8', fontWeight: 600,
+    borderColor: '#60a5fa', background: '#eff6ff',
   }
 
   // Selected category lookup
@@ -2013,6 +2028,18 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
           )}
 
           {/* SINGLE MODE — only show if not in split mode */}
+          {!isSplit && activeSuggestion && (categoryIsSuggested || subcategoryIsSuggested) && (
+            <div style={{
+              margin: '0 0 10px', padding: '8px 12px', borderRadius: 4,
+              background: '#eff6ff', border: '1px solid #93c5fd',
+              color: '#1d4ed8', fontSize: 12,
+            }}>
+              <strong>Suggested category</strong> (shown in blue), taken from the last payment
+              to this payee{activeSuggestion.date ? ` on ${activeSuggestion.date.split('-').reverse().join('/')}` : ''}
+              {activeSuggestion.reference_number ? ` (${activeSuggestion.reference_number})` : ''}.
+              Check it, change it if it is wrong, then save.
+            </div>
+          )}
           {!isSplit && (
           <div className="form-group">
             <label>Category *</label>
@@ -2020,6 +2047,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
               value={form.category_id}
               onChange={(e) => setForm({ ...form, category_id: e.target.value })}
               className="form-input"
+              style={categoryIsSuggested ? SUGGESTED_STYLE : undefined}
             >
               <option value="">— Select category —</option>
               {categories.map(c => (
@@ -2041,6 +2069,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                 inactiveNames={inactiveProjects}
                 onAdd={addProject}
                 placeholder="— Select project —"
+                style={subcategoryIsSuggested && form.subcategory_name ? SUGGESTED_STYLE : undefined}
               />
             </div>
           )}
@@ -2053,6 +2082,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                 value={form.subcategory_id}
                 onChange={(e) => handleSubcategoryChange(e.target.value)}
                 className="form-input"
+                style={subcategoryIsSuggested && form.subcategory_id ? SUGGESTED_STYLE : undefined}
               >
                 <option value="">— Select subcategory —</option>
                 {subcategories.map(s => (
