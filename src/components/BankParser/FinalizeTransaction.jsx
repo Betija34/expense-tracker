@@ -274,8 +274,12 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
     () => dbClients.filter(c => !c.active).map(c => c.trade_name),
     [dbClients]
   )
-  const initialClient = isEditMode && isRealProject(existingExpense.client_name)
-    ? existingExpense.client_name : ''
+  // Incoming fee + expenses split suggested by invoice pairing
+  // (lib/invoiceMatchSuggest.js): shared client of the split.
+  const suggestedSplit = !isEditMode && suggestion?.split ? suggestion.split : null
+  const initialClient = isEditMode
+    ? (isRealProject(existingExpense.client_name) ? existingExpense.client_name : '')
+    : (suggestedSplit?.client_name || '')
   const initialCustomClient = ''
 
   const [form, setForm] = useState({
@@ -303,7 +307,8 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
     // Invoice number(s) for incoming Client Payment / Reimbursement. Free-text,
     // supports multiple values (comma-separated) when one transfer settles
     // multiple invoices of the same category.
-    invoice_number:    isEditMode ? (existingExpense.invoice_number || '') : '',
+    invoice_number:    isEditMode ? (existingExpense.invoice_number || '')
+                         : (!suggestedSplit && suggestion?.invoice_number) || '',
     // Optional override of the bank settlement date for travel-period
     // matching. Card swiped Mar 11, bank posts Mar 13 → set invoice_date
     // = 2026-03-11 so the expense matches the Mar 10-12 Athens trip.
@@ -327,7 +332,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
   // mode so the user can immediately edit the whole group. Otherwise default
   // to single mode (toggle off).
   const isExistingSplit = isEditMode && !!existingExpense?.is_split && !!existingExpense?.split_group_id
-  const [isSplit, setIsSplit] = useState(isExistingSplit)
+  const [isSplit, setIsSplit] = useState(isExistingSplit || !!suggestedSplit)
   // All siblings of the existing split group (loaded once, used to pre-fill
   // every portion slot so the user can edit the whole group as one unit).
   const [groupSiblings, setGroupSiblings] = useState([])
@@ -382,6 +387,12 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
       shareholder_code: '',
     }
   }), {})
+  if (suggestedSplit) {
+    initialPortions.payment = { ...initialPortions.payment,
+      amount: String(suggestedSplit.payment.amount), invoice_number: suggestedSplit.payment.invoice_number }
+    initialPortions.reimbursement = { ...initialPortions.reimbursement,
+      amount: String(suggestedSplit.reimbursement.amount), invoice_number: suggestedSplit.reimbursement.invoice_number }
+  }
   const [portions, setPortions] = useState(initialPortions)
   const [allSubcats, setAllSubcats] = useState([])
   // One-shot guard so the edit-mode split pre-fill runs only the first time
@@ -530,6 +541,54 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
   const SUGGESTED_STYLE = {
     color: '#1d4ed8', fontWeight: 600,
     borderColor: '#60a5fa', background: '#eff6ff',
+  }
+
+  // Open (unpaid) invoices this payer could be paying — pick list for
+  // incoming payments (lib/invoiceMatchSuggest.js candidatesFor). Clicking
+  // an invoice adds / removes its number; fee + expenses together switch the
+  // window to the Client Payment / Client Reimbursement split.
+  const invoiceCandidates = !isEditMode && direction === 'in' ? (suggestion?.invoiceCandidates || []) : []
+  const dmy = (iso) => (iso ? iso.split('-').reverse().join('/') : '')
+  const creditNoteText = (inv) => (inv.credit_notes || [])
+    .map(c => `credit note ${c.number || ''} €${Number(c.amount).toFixed(2)}${c.issued ? ` (${dmy(c.issued)})` : ''}`)
+    .join(', ')
+  const OVERPAY_WARNING = (list) =>
+    `⚠ ${list.map(i => `${i.number} (${i.client_name})`).join(', ')} ${list.length > 1 ? 'were' : 'was'} cancelled by ` +
+    `${list.map(creditNoteText).join('; ')}. If this money is for ${list.length > 1 ? 'them' : 'it'}, it is an ` +
+    `overpayment on the client's account: check the statement of account.`
+  const selectedInvoiceNumbers = isSplit
+    ? [...parseInvoiceNumbers(portions.payment?.invoice_number || ''), ...parseInvoiceNumbers(portions.reimbursement?.invoice_number || '')]
+    : parseInvoiceNumbers(form.invoice_number || '')
+  const selectedCandidates = invoiceCandidates.filter(c => selectedInvoiceNumbers.includes(c.number))
+  const selectedCandidatesTotal = Math.round(selectedCandidates.reduce((t, c) => t + c.amount, 0) * 100) / 100
+  const toggleInvoiceCandidate = (inv) => {
+    const numbers = selectedInvoiceNumbers.includes(inv.number)
+      ? selectedInvoiceNumbers.filter(n => n !== inv.number)
+      : [...selectedInvoiceNumbers, inv.number]
+    const chosen = invoiceCandidates.filter(c => numbers.includes(c.number))
+    const pay = chosen.filter(c => c.kind === 'payment')
+    const reim = chosen.filter(c => c.kind === 'reimbursement')
+    const nums = (list) => list.map(c => c.number).join(', ')
+    const sum = (list) => String(Math.round(list.reduce((t, c) => t + c.amount, 0) * 100) / 100)
+    const client = chosen[0]?.client_name || ''
+    if (pay.length && reim.length) {
+      setIsSplit(true)
+      setIncomingSplitKind('client')
+      setForm(f => ({ ...f, client_name: client || f.client_name, custom_client_name: '' }))
+      updatePortion('payment', { amount: sum(pay), invoice_number: nums(pay) })
+      updatePortion('reimbursement', { amount: sum(reim), invoice_number: nums(reim) })
+      return
+    }
+    setIsSplit(false)
+    const catName = reim.length ? 'Client Reimbursement' : 'Client Payment'
+    const cat = chosen.length ? categories.find(c => c.name === catName) : null
+    setForm(f => ({
+      ...f,
+      category_id: cat ? cat.id : f.category_id,
+      subcategory_name: client || f.subcategory_name,
+      subcategory_id: client ? '' : f.subcategory_id,
+      invoice_number: numbers.join(', '),
+    }))
   }
 
   // Selected category lookup
@@ -1866,6 +1925,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                 inactiveNames={inactiveProjects}
                 onAdd={addProject}
                 placeholder="— Select client / project —"
+                style={suggestedSplit && form.client_name === suggestedSplit.client_name ? SUGGESTED_STYLE : undefined}
               />
             </div>
           )}
@@ -1903,7 +1963,8 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                       value={p.amount}
                       onChange={(e) => updatePortion(t.key, { amount: e.target.value })}
                       className="form-input"
-                      style={{ marginBottom: 6 }}
+                      style={{ marginBottom: 6,
+                        ...(suggestedSplit?.[t.key] && p.amount === String(suggestedSplit[t.key].amount) ? SUGGESTED_STYLE : {}) }}
                     />
 
                     {/* INCOMING refund split: details text for the company
@@ -1938,6 +1999,7 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                           value={p.invoice_number}
                           onChange={(e) => updatePortion(t.key, { invoice_number: e.target.value })}
                           className="form-input"
+                          style={suggestedSplit?.[t.key] && p.invoice_number === suggestedSplit[t.key].invoice_number ? SUGGESTED_STYLE : undefined}
                         />
                       </>
                     )}
@@ -2028,7 +2090,85 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
           )}
 
           {/* SINGLE MODE — only show if not in split mode */}
-          {!isSplit && activeSuggestion && (categoryIsSuggested || subcategoryIsSuggested) && (
+          {invoiceCandidates.length > 0 && (
+            <div style={{
+              margin: '0 0 10px', padding: '8px 12px', borderRadius: 4,
+              background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: 12, color: '#334155',
+            }}>
+              <strong>Open invoices {suggestion?.payerKnown ? 'for this payer' : '(payer not recognised, all clients)'}</strong>
+              <span style={{ color: '#64748b' }}> · not yet paid · click to add or remove</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                {invoiceCandidates.map(inv => {
+                  const on = selectedInvoiceNumbers.includes(inv.number)
+                  const exact = Math.abs(inv.amount - bankAmount) < 0.005
+                  const cn = creditNoteText(inv)
+                  return (
+                    <button
+                      type="button"
+                      key={`${inv.client_id}|${inv.number}`}
+                      onClick={() => toggleInvoiceCandidate(inv)}
+                      title={(inv.issued ? `Issued ${dmy(inv.issued)}` : '') + (cn ? `\n${inv.cancelled ? 'CANCELLED by ' : ''}${cn}` : '')}
+                      style={{
+                        border: `1px solid ${inv.cancelled ? '#dc2626' : on ? '#1d4ed8' : exact ? '#16a34a' : '#cbd5e1'}`,
+                        background: on ? (inv.cancelled ? '#fee2e2' : '#dbeafe') : inv.cancelled ? '#fef2f2' : 'white',
+                        color: inv.cancelled ? '#991b1b' : on ? '#1d4ed8' : '#334155',
+                        borderRadius: 4, padding: '3px 8px', fontSize: 12, cursor: 'pointer',
+                        fontWeight: on ? 600 : 400,
+                      }}
+                    >
+                      {on ? '✓ ' : ''}{inv.number} · {inv.client_name} · {inv.kind === 'payment' ? 'fee' : 'expenses'} · €{inv.amount.toFixed(2)}
+                      {inv.cancelled && ` · ⚠ CANCELLED by ${cn}`}
+                      {!inv.cancelled && cn && ` (after ${cn})`}
+                    </button>
+                  )
+                })}
+              </div>
+              <div style={{ marginTop: 6, color: Math.abs(selectedCandidatesTotal - bankAmount) < 0.005 ? '#15803d' : '#92400e' }}>
+                Selected: €{selectedCandidatesTotal.toFixed(2)} of €{bankAmount.toFixed(2)} received
+                {selectedCandidates.length > 0 && Math.abs(selectedCandidatesTotal - bankAmount) < 0.005 ? ' ✓ matches' : ''}
+                {new Set(selectedCandidates.map(c => c.client_id)).size > 1 &&
+                  ' · ⚠ invoices from different projects: one transfer records one project'}
+              </div>
+              {selectedCandidates.some(c => c.cancelled) && (
+                <div style={{ marginTop: 6, color: '#991b1b', fontWeight: 600 }}>
+                  {OVERPAY_WARNING(selectedCandidates.filter(c => c.cancelled))}
+                </div>
+              )}
+            </div>
+          )}
+          {activeSuggestion?.invoiceMatch && (
+            <div style={{
+              margin: '0 0 10px', padding: '8px 12px', borderRadius: 4,
+              background: '#eff6ff', border: '1px solid #93c5fd',
+              color: '#1d4ed8', fontSize: 12,
+            }}>
+              <strong>Suggested invoice{activeSuggestion.invoiceMatch.invoices.length > 1 ? 's' : ''}</strong> (shown
+              in blue), matched on {activeSuggestion.invoiceMatch.how}:
+              <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                {activeSuggestion.invoiceMatch.invoices.map(i => (
+                  <li key={i.number}>
+                    {i.number} · {i.client_name} · {i.kind === 'payment' ? 'fee' : 'expenses'} · €{i.amount.toFixed(2)}
+                    {i.issued ? ` · issued ${i.issued.split('-').reverse().join('/')}` : ''}
+                    {i.cancelled && <strong style={{ color: '#991b1b' }}> · CANCELLED by {creditNoteText(i)}</strong>}
+                  </li>
+                ))}
+              </ul>
+              {activeSuggestion.invoiceMatch.invoices.some(i => i.cancelled) && (
+                <div style={{ marginTop: 6, color: '#991b1b', fontWeight: 600 }}>
+                  {OVERPAY_WARNING(activeSuggestion.invoiceMatch.invoices.filter(i => i.cancelled))}
+                </div>
+              )}
+              {activeSuggestion.invoiceMatch.alternatives.length > 0 && (
+                <div style={{ marginTop: 6, color: '#92400e' }}>
+                  ⚠ The same amount also fits: {activeSuggestion.invoiceMatch.alternatives
+                    .map(a => a.map(i => `${i.number} (${i.client_name})`).join(' + ')).join('; ')}.
+                  Check the remittance and change the project / invoice # if needed.
+                </div>
+              )}
+              <div style={{ marginTop: 6 }}>Check it, change it if it is wrong, then save. The invoice is marked paid only when you save.</div>
+            </div>
+          )}
+          {!isSplit && activeSuggestion && !activeSuggestion.invoiceMatch && (categoryIsSuggested || subcategoryIsSuggested) && (
             <div style={{
               margin: '0 0 10px', padding: '8px 12px', borderRadius: 4,
               background: '#eff6ff', border: '1px solid #93c5fd',
@@ -2160,6 +2300,8 @@ export function FinalizeTransaction({ transaction, companyId, companyName, exist
                   value={form.invoice_number}
                   onChange={(e) => setForm({ ...form, invoice_number: e.target.value })}
                   className="form-input"
+                  style={activeSuggestion?.invoice_number && !suggestedSplit &&
+                    form.invoice_number === activeSuggestion.invoice_number ? SUGGESTED_STYLE : undefined}
                 />
               </div>
             )

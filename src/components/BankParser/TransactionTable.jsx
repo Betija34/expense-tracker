@@ -233,14 +233,40 @@ export function TransactionTable({ selectedCompany, selectedMonth, selectedYear,
     }
     const s = suggestionsMap.get(transaction.id)
     if (!s) return <span style={{ color: '#9ca3af' }} title="New payee, no earlier category to suggest">—</span>
+    const openCount = s.invoiceCandidates?.length || 0
+    const openChip = openCount > 0 && (
+      <span style={{ marginLeft: 6, color: '#475569', fontWeight: 400, whiteSpace: 'nowrap' }}
+        title={s.invoiceCandidates.map(i => `${i.number} · ${i.client_name} · €${i.amount.toFixed(2)}${i.cancelled ? ' · CANCELLED by credit note' : ''}`).join('\n')}>
+        📄 {openCount} open invoice{openCount > 1 ? 's' : ''}
+      </span>
+    )
+    if (!s.category_name) {
+      return <span style={{ fontSize: 12 }}><span style={{ color: '#9ca3af' }}>—</span>{openChip}</span>
+    }
     const tip = (s.date
       ? `Suggested: last used ${fmtDmy(s.date)}` +
         (s.reference_number ? ` (${s.reference_number})` : '') +
         `, matched on ${s.matchedOn}.`
       : `Suggested by the ${s.matchedOn}.`) + ' Click ✓ to check and save.'
+    const alts = s.invoiceMatch?.alternatives?.length || 0
     return (
-      <span title={tip} style={{ color: SUGGESTED_BLUE, fontSize: 12, fontWeight: 600 }}>
+      <span title={tip + (alts ? `\nSame amount also fits: ${s.invoiceMatch.alternatives
+        .map(a => a.map(i => `${i.number} (${i.client_name})`).join(' + ')).join('; ')}` : '')}
+        style={{ color: SUGGESTED_BLUE, fontSize: 12, fontWeight: 600 }}>
         {categoryLabel(s.category_name, s.subcategory_name)}
+        {s.invoiceMatch && (
+          <span style={{ fontWeight: 400 }}> · inv {s.invoice_number}</span>
+        )}
+        {alts > 0 && (
+          <span style={{ marginLeft: 6, color: '#92400e', fontWeight: 600 }}>⚠ {alts} other match{alts > 1 ? 'es' : ''}</span>
+        )}
+        {s.invoiceMatch?.invoices?.some(i => i.cancelled) && (
+          <span style={{ marginLeft: 6, color: '#991b1b', fontWeight: 600, whiteSpace: 'nowrap' }}
+            title="This invoice was cancelled by a credit note: a payment for it is an overpayment, check the statement of account">
+            ⚠ cancelled invoice
+          </span>
+        )}
+        {openChip}
         <span style={{
           marginLeft: 6, padding: '0 6px', borderRadius: 999,
           background: '#dbeafe', border: '1px solid #93c5fd',

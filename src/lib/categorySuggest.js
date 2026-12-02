@@ -30,6 +30,8 @@
 //   No suggestion when nothing overlaps enough.
 
 import { supabase } from '../supabaseClient'
+import { normalizeInvoiceNumber } from './invoicePaymentMatcher'
+import { buildInvoiceMatcher } from './invoiceMatchSuggest'
 
 const PLACEHOLDER_CATEGORIES = new Set(['Uncategorized', 'Uncategorized (in)'])
 
@@ -83,6 +85,32 @@ function isFeeLine(text) {
   if (!text) return false
   const padded = ' ' + String(text).toLowerCase().replace(/[^\p{L}]+/gu, ' ') + ' '
   return FEE_WORDS.some(w => padded.includes(` ${w} `))
+}
+
+// The payer's name on an incoming transfer: the words after "by" on
+// "INWARD CY2611... by 613 INVESTMEN... Transfer to Other ..". The bank
+// cuts names off at different lengths ("613 INVESTMENT GR", "613 INVESTMEN",
+// "613 Investment Group"), so names are compared word by word on their
+// common beginning. Lines without "by" (e.g. Urban City's "Credit Advice
+// ... BOC Transfer RABONA HOLDIN") fall back to the word overlap.
+function payerName(text) {
+  const m = String(text || '').match(/\bby\s+(.+?)(?:\.{2,}|\s+transfer\b|\s+tips\b|$)/i)
+  if (!m) return null
+  const words = m[1].toLowerCase().replace(/(?<=\p{L})0|0(?=\p{L})/gu, 'o')
+    .replace(/[^\p{L}\d]+/gu, ' ').trim().split(' ').filter(Boolean).slice(0, 2)
+  return words.length ? words : null
+}
+function samePayer(a, b) {
+  if (!a || !b) return false
+  const n = Math.min(a.length, b.length)
+  for (let i = 0; i < n; i++) {
+    const x = a[i], y = b[i]
+    const short = x.length <= y.length ? x : y
+    const long = short === x ? y : x
+    if (short.length < 2 || !long.startsWith(short)) return false
+    if (i === 0 && short.length < 2) return false
+  }
+  return n > 0
 }
 
 // Overlap of two word sets: shared words / all words (0 to 1).
@@ -168,7 +196,7 @@ export async function buildCategorySuggester(companyId) {
   const empty = () => null
   if (!companyId) return empty
 
-  const [categories, subcategories, expenses, bankTxs] = await Promise.all([
+  const [categories, subcategories, expenses, bankTxs, invoices, clients] = await Promise.all([
     fetchAll(() => supabase
       .from('expense_categories')
       .select('id, name, is_active, direction')
@@ -179,7 +207,7 @@ export async function buildCategorySuggester(companyId) {
       .order('id')),
     fetchAll(() => supabase
       .from('expenses')
-      .select('id, date, updated_at, vendor, direction, category_id, subcategory_id, subcategory_name, is_split, split_group_id, bank_transaction_id, reference_number')
+      .select('id, date, updated_at, vendor, direction, category_id, subcategory_id, subcategory_name, is_split, split_group_id, bank_transaction_id, reference_number, invoice_number')
       .eq('company_id', companyId)
       .not('category_id', 'is', null)
       .order('id')),
@@ -189,10 +217,64 @@ export async function buildCategorySuggester(companyId) {
       .eq('company_id', companyId)
       .eq('status', 'matched')
       .order('id')),
+    fetchAll(() => supabase
+      .from('invoices')
+      .select('id, client_id, invoice_type, invoice_number, amount_total, date_issued, date_paid, description')
+      .eq('company_id', companyId)
+      .order('id')),
+    fetchAll(() => supabase
+      .from('clients')
+      .select('id, trade_name')
+      .eq('company_id', companyId)
+      .order('id')),
   ])
 
   const catById = new Map(categories.map(c => [c.id, c]))
   const descByTxId = new Map(bankTxs.map(b => [b.id, b.description]))
+
+  // ---- Invoice pairing for incoming payments (lib/invoiceMatchSuggest.js) ----
+  // Which client(s) each invoice number belongs to.
+  const clientsByInvoiceNo = new Map()
+  for (const inv of invoices) {
+    if (!inv.invoice_number || !inv.client_id) continue
+    const n = normalizeInvoiceNumber(inv.invoice_number)
+    if (!clientsByInvoiceNo.has(n)) clientsByInvoiceNo.set(n, new Set())
+    clientsByInvoiceNo.get(n).add(inv.client_id)
+  }
+  // Invoices already quoted on a saved incoming payment (never suggested
+  // again), and which clients each payer has paid for before.
+  const usedInvoiceNumbers = new Set()
+  const payerHistory = []
+  for (const e of expenses) {
+    if (e.direction !== 'in' || !e.invoice_number) continue
+    const paidClients = new Set()
+    for (const raw of String(e.invoice_number).split(',')) {
+      const n = normalizeInvoiceNumber(raw.trim())
+      for (const cid of clientsByInvoiceNo.get(n) || []) {
+        usedInvoiceNumbers.add(`${cid}|${n}`)
+        paidClients.add(cid)
+      }
+    }
+    const desc = e.bank_transaction_id ? descByTxId.get(e.bank_transaction_id) : e.vendor
+    const tokens = payeeTokens(desc)
+    if (paidClients.size && (tokens.size || payerName(desc))) {
+      payerHistory.push({ tokens, name: payerName(desc), clients: paidClients })
+    }
+  }
+  const payerClientIds = (description) => {
+    const t = payeeTokens(description)
+    const name = payerName(description)
+    const out = new Set()
+    for (const h of payerHistory) {
+      const match = name && h.name ? samePayer(name, h.name) : similarity(t, h.tokens) >= MIN_SCORE
+      if (match) h.clients.forEach(c => out.add(c))
+    }
+    return out
+  }
+  const { matchPayment, candidatesFor } = buildInvoiceMatcher({ invoices, clients, usedInvoiceNumbers, payerClientIds })
+  const catByName = (name) => categories.find(c => c.name === name && c.is_active && c.direction === 'in')
+  const clientPaymentCat = catByName('Client Payment')
+  const clientReimbCat = catByName('Client Reimbursement')
 
   // Resolve each fixed rule's category / subcategory names to ids once.
   const rules = FIXED_RULES.map(r => {
@@ -228,7 +310,17 @@ export async function buildCategorySuggester(companyId) {
     })
   }
 
-  return function suggest(transaction) {
+  // Incoming payments: whatever is suggested, also attach the open invoices
+  // this payer could be paying, for the pick list in the Finalize window.
+  return function suggestWithCandidates(transaction) {
+    const s = suggest(transaction)
+    if (!transaction || transaction.transaction_type !== 'credit') return s
+    const c = candidatesFor({ description: transaction.description, date: transaction.transaction_date })
+    if (!c.invoices.length) return s
+    return { ...(s || {}), invoiceCandidates: c.invoices, payerKnown: c.payerKnown }
+  }
+
+  function suggest(transaction) {
     if (!transaction) return null
     const dir = transaction.transaction_type === 'credit' ? 'in' : 'out'
 
@@ -246,6 +338,46 @@ export async function buildCategorySuggester(companyId) {
           score: 1,
           matchedOn: rule.label,
         }
+      }
+    }
+
+    if (dir === 'in' && clientPaymentCat && clientReimbCat) {
+      const m = matchPayment({
+        description: transaction.description,
+        amount: transaction.amount,
+        date: transaction.transaction_date,
+      })
+      if (m) {
+        const pay = m.invoices.filter(i => i.kind === 'payment')
+        const reim = m.invoices.filter(i => i.kind === 'reimbursement')
+        const nums = (list) => list.map(i => i.number).join(', ')
+        const sum = (list) => Math.round(list.reduce((s, i) => s + i.amount, 0) * 100) / 100
+        const client = m.invoices[0].client_name
+        const base = {
+          subcategory_id: '',
+          subcategory_name: client,
+          date: null,
+          reference_number: '',
+          vendor: '',
+          score: 1,
+          matchedOn: `invoice pairing (${m.how})`,
+          invoiceMatch: m,
+        }
+        if (pay.length && reim.length) {
+          return {
+            ...base,
+            category_id: '',
+            category_name: 'Client Payment + Client Reimbursement',
+            invoice_number: nums(m.invoices),
+            split: {
+              client_name: client,
+              payment: { amount: sum(pay), invoice_number: nums(pay) },
+              reimbursement: { amount: sum(reim), invoice_number: nums(reim) },
+            },
+          }
+        }
+        const cat = pay.length ? clientPaymentCat : clientReimbCat
+        return { ...base, category_id: cat.id, category_name: cat.name, invoice_number: nums(m.invoices) }
       }
     }
 
