@@ -37,7 +37,12 @@ const PLACEHOLDER_CATEGORIES = new Set(['Uncategorized', 'Uncategorized (in)'])
 // was paid, so they are ignored when comparing payees.
 const BOILERPLATE = new Set([
   'bank', 'boc', 'transfer', 'transf', 'internet', 'debit', 'credit', 'eur',
-  'card', 'purchase', 'sale', 'auth', 'pos', 'payment', 'cy', 'cyp',
+  'card', 'car', 'purchase', 'sale', 'auth', 'pos', 'payment', 'other', 'na',
+  'inward', 'outward', 'by', 'tips', 'advice',
+  // country codes the bank prints before / after card merchants
+  'cy', 'cyp', 'gr', 'grc', 'il', 'isr', 'it', 'ita', 'irl', 'ie', 'est', 'ee',
+  'hu', 'hun', 'gb', 'gbr', 'uk', 'de', 'deu', 'fr', 'fra', 'nl', 'nld', 'at',
+  'aut', 'us', 'usa', 'es', 'esp', 'pt', 'prt', 'ch', 'che', 'lu', 'lux', 'bg', 'bgr',
   'ltd', 'limited', 'the', 'to', 'from', 'of', 'and', 'for',
   'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
   'september', 'october', 'november', 'december',
@@ -56,7 +61,9 @@ const ACCOUNT_NUMBER = /(?<!\d)357\d{9}(?!\d)/g
 // account numbers added as "acct<number>".
 export function payeeTokens(text) {
   if (!text) return new Set()
-  const str = String(text)
+  // OCR reads the letter O as zero inside merchant codes ("Z0IA51" vs
+  // "ZOIA51"); a 0 touching a letter is turned back into "o".
+  const str = String(text).replace(/(?<=\p{L})0|0(?=\p{L})/gu, 'o')
   const words = str
     .toLowerCase()
     .replace(/[^\p{L}]+/gu, ' ')
@@ -64,6 +71,18 @@ export function payeeTokens(text) {
     .filter(w => w.length > 1 && !BOILERPLATE.has(w))
   const accounts = (str.match(ACCOUNT_NUMBER) || []).map(n => `acct${n}`)
   return new Set([...words, ...accounts])
+}
+
+// Bank fee lines (card admin fee, cash advance fee, membership fee,
+// commission) often repeat the merchant of the purchase they belong to, e.g.
+// "CardTxnAdmin GR 7011Z0IA51 SINGLEPERSON" next to the hotel purchase
+// itself. Fee lines and ordinary payments are therefore only ever compared
+// with their own kind.
+const FEE_WORDS = ['cardtxnadmin', 'fee', 'fees', 'commission']
+function isFeeLine(text) {
+  if (!text) return false
+  const padded = ' ' + String(text).toLowerCase().replace(/[^\p{L}]+/gu, ' ') + ' '
+  return FEE_WORDS.some(w => padded.includes(` ${w} `))
 }
 
 // Overlap of two word sets: shared words / all words (0 to 1).
@@ -90,15 +109,40 @@ const AIRLINE_NAMES = [
   'emirates', 'ita airways', 'air serbia', 'lot polish', 'tarom',
 ]
 const AIRLINE_EXCLUDE = ['cardtxnadmin', 'fee', 'fees', 'commission']
-const AIRLINE_CATEGORY = 'Travel Expenses'
-const AIRLINE_SUBCATEGORY = 'Transportation'
 
 function isAirlinePayment(text) {
   if (!text) return false
+  if (isFeeLine(text)) return false
+  // Card merchant category code 4511 = airlines ("GR 4511 AEGEAN WEB").
+  if (/(?:^|\s)[A-Z]{2}\s?4511(?!\d)/.test(String(text))) return true
   const padded = ' ' + String(text).toLowerCase().replace(/[^\p{L}\d]+/gu, ' ').replace(/(\d)(\p{L})/gu, '$1 $2').replace(/\d+/g, ' ').replace(/\s+/g, ' ').trim() + ' '
   if (AIRLINE_EXCLUDE.some(w => padded.includes(` ${w} `))) return false
   return AIRLINE_NAMES.some(a => padded.includes(` ${a} `))
 }
+
+// Fixed rules, checked before the history. Outgoing payments only; bank fee
+// lines (card admin fee etc.) are never caught by a rule.
+//   - Airlines -> Travel Expenses > Transportation (Betija, 2 Dec 2026)
+//   - ZOIA51 / SINGLEPERSON SA, the Athens accommodation provider ->
+//     Travel Expenses > Accommodation, whatever the amount (Betija, 2 Dec 2026)
+// To add a merchant, add a line here.
+const FIXED_RULES = [
+  {
+    label: 'airline rule (all airline payments are Travel Expenses)',
+    test: isAirlinePayment,
+    category: 'Travel Expenses',
+    subcategory: 'Transportation',
+  },
+  {
+    label: 'Athens accommodation rule (ZOIA51 / SINGLEPERSON SA)',
+    test: (text) => {
+      const t = payeeTokens(text)
+      return t.has('zoia') || t.has('singleperson')
+    },
+    category: 'Travel Expenses',
+    subcategory: 'Accommodation',
+  },
+]
 
 // Supabase returns at most 1000 rows per request, so page through.
 async function fetchAll(buildQuery) {
@@ -150,9 +194,12 @@ export async function buildCategorySuggester(companyId) {
   const catById = new Map(categories.map(c => [c.id, c]))
   const descByTxId = new Map(bankTxs.map(b => [b.id, b.description]))
 
-  const airlineCat = categories.find(c => c.name === AIRLINE_CATEGORY && c.is_active && c.direction === 'out')
-  const airlineSub = airlineCat && subcategories.find(
-    sc => sc.category_id === airlineCat.id && sc.name === AIRLINE_SUBCATEGORY)
+  // Resolve each fixed rule's category / subcategory names to ids once.
+  const rules = FIXED_RULES.map(r => {
+    const cat = categories.find(c => c.name === r.category && c.is_active && c.direction === 'out')
+    const sub = cat && subcategories.find(sc => sc.category_id === cat.id && sc.name === r.subcategory)
+    return cat ? { ...r, cat, sub } : null
+  }).filter(Boolean)
 
   // Every usable past payment, per direction, with its word sets.
   const history = { in: [], out: [] }
@@ -165,7 +212,9 @@ export async function buildCategorySuggester(companyId) {
     const descTokens = payeeTokens(e.bank_transaction_id ? descByTxId.get(e.bank_transaction_id) : null)
     const vendorTokens = payeeTokens(e.vendor)
     if (!descTokens.size && !vendorTokens.size) continue
+    const histText = e.bank_transaction_id ? descByTxId.get(e.bank_transaction_id) : e.vendor
     history[dir].push({
+      isFee: isFeeLine(histText),
       descTokens,
       vendorTokens,
       category_id: e.category_id,
@@ -183,26 +232,31 @@ export async function buildCategorySuggester(companyId) {
     if (!transaction) return null
     const dir = transaction.transaction_type === 'credit' ? 'in' : 'out'
 
-    if (dir === 'out' && airlineCat && isAirlinePayment(transaction.description)) {
-      return {
-        category_id: airlineCat.id,
-        category_name: airlineCat.name,
-        subcategory_id: airlineSub ? airlineSub.id : '',
-        subcategory_name: airlineSub ? airlineSub.name : '',
-        date: null,
-        reference_number: '',
-        vendor: '',
-        score: 1,
-        matchedOn: 'airline rule (all airline payments are Travel Expenses)',
+    if (dir === 'out' && !isFeeLine(transaction.description)) {
+      const rule = rules.find(r => r.test(transaction.description))
+      if (rule) {
+        return {
+          category_id: rule.cat.id,
+          category_name: rule.cat.name,
+          subcategory_id: rule.sub ? rule.sub.id : '',
+          subcategory_name: rule.sub ? rule.sub.name : '',
+          date: null,
+          reference_number: '',
+          vendor: '',
+          score: 1,
+          matchedOn: rule.label,
+        }
       }
     }
 
     const tokens = payeeTokens(transaction.description)
     if (!tokens.size) return null
 
+    const txIsFee = isFeeLine(transaction.description)
     let best = null
     let bestScore = 0
     for (const h of history[dir]) {
+      if (h.isFee !== txIsFee) continue
       const score = Math.max(similarity(tokens, h.descTokens), similarity(tokens, h.vendorTokens))
       if (score < MIN_SCORE) continue
       if (score > bestScore + 1e-9 || (Math.abs(score - bestScore) <= 1e-9 && isNewer(h, best))) {
@@ -211,7 +265,7 @@ export async function buildCategorySuggester(companyId) {
       }
     }
     if (!best) return null
-    const { descTokens, vendorTokens, ...rest } = best
+    const { descTokens, vendorTokens, isFee, ...rest } = best
     return {
       ...rest,
       score: bestScore,
